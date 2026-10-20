@@ -24,6 +24,7 @@ import (
 
 	"vitess.io/vitess/go/list"
 	"vitess.io/vitess/go/stats"
+	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/loadshed"
 )
 
@@ -77,6 +78,9 @@ type waitlist[C Connection] struct {
 	onWait func()
 	// onWaiterCapReached is called when the waitlist has reached its maximum capacity.
 	onWaiterCapReached func()
+
+	// poolLabel names the pool in Snake logs. It is set by registerStats and guarded by mu.
+	poolLabel string
 }
 
 // waitForConn blocks until a connection with the given Setting is returned by another client,
@@ -366,6 +370,9 @@ func (wl *waitlist[C]) transitionLocked() []*list.Element[waiter[C]] {
 	if movesQueues {
 		wl.transitioning.Store(true)
 		defer wl.transitioning.Store(false)
+		if wl.poolLabel != "" {
+			log.Infof("Snake waitlist transition: pool=%s from=%s to=%s waiters=%d handling both waitlists", wl.poolLabel, wl.activeMode, desiredMode, wl.numWaiting())
+		}
 	}
 
 	var dropped []*list.Element[waiter[C]]
@@ -437,6 +444,10 @@ func (wl *waitlist[C]) registerStats(exporter waitlistStatsExporter, poolName st
 	}
 
 	loadshed.PublishStats(exporter, statsName, wl.snake)
+
+	wl.mu.Lock()
+	wl.poolLabel = poolLabel
+	wl.mu.Unlock()
 
 	snakeModeGauges.Lock()
 	exporterName := exporter.Name()
