@@ -409,7 +409,13 @@ func (throttler *Throttler) normalizeThrottlerConfig(throttlerConfig *topodatapb
 	return throttlerConfig
 }
 
-func (throttler *Throttler) WatchSrvKeyspaceCallback(srvks *topodatapb.SrvKeyspace, err error) bool {
+// WatchSrvKeyspaceCallback applies a SrvKeyspace change. ctx is the context of the Open that started the listener,
+// which Close cancels. Once it is cancelled, the callback returns false without applying the change, and a change
+// that it passed on to the Operate loop, which hasn't received it yet, is dropped.
+func (throttler *Throttler) WatchSrvKeyspaceCallback(ctx context.Context, srvks *topodatapb.SrvKeyspace, err error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	if err != nil {
 		if !topo.IsErrType(err, topo.Interrupted) && !errors.Is(err, context.Canceled) {
 			log.Errorf("WatchSrvKeyspaceCallback error: %v", err)
@@ -425,6 +431,10 @@ func (throttler *Throttler) WatchSrvKeyspaceCallback(srvks *topodatapb.SrvKeyspa
 	if throttler.IsEnabled() {
 		// Throttler is enabled and we should apply the config change
 		// through Operate() or else we get into race conditions.
+		// slack-22.0 backport note: vitessio#21899 (applied just before this commit) replaced the per-change goroutine
+		// with pendingThrottlerConfig plus a non-blocking signal on the Operate's own channel, so there is no send
+		// left to cancel here; Close drops pendingThrottlerConfig instead, which is what this commit's select on
+		// ctx.Done achieved upstream.
 		throttler.pendingThrottlerConfig = throttlerConfig
 		select {
 		case throttler.throttlerConfigChan <- struct{}{}:
@@ -666,10 +676,7 @@ func (throttler *Throttler) retryReadAndApplyThrottlerConfig(ctx context.Context
 				// drops a listener that returns false for a change, so this one stops at the first change
 				// after ctx is cancelled, without applying it; the next Open starts its own.
 				throttler.srvTopoServer.WatchSrvKeyspace(ctx, throttler.tabletAlias.Cell, throttler.keyspace, func(srvks *topodatapb.SrvKeyspace, err error) bool {
-					if ctx.Err() != nil {
-						return false
-					}
-					return throttler.WatchSrvKeyspaceCallback(srvks, err)
+					return throttler.WatchSrvKeyspaceCallback(ctx, srvks, err)
 				})
 			})
 			return
@@ -724,6 +731,9 @@ func (throttler *Throttler) Close() {
 	}
 	throttler.Disable()
 	throttler.isLeader.Store(false)
+	// A change that the SrvKeyspace listener left for the Operate loop must not be applied by the Operate of a
+	// later Enable, after the next Open has applied the current config (vitessio#21900). initMutex is held here.
+	throttler.pendingThrottlerConfig = nil
 
 	// The below " != nil " checks are relevant to unit tests, where perhaps not all
 	// fields are supplied.
