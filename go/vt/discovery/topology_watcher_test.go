@@ -670,6 +670,24 @@ func TestFilterByKeyspaceSkipsIgnoredTablets(t *testing.T) {
 	tw.Stop()
 }
 
+// grpcPortCheckingHealthCheck is a FakeHealthCheck that, like HealthCheckImpl,
+// skips tablets without a grpc port in AddTablet and ReplaceTablet.
+type grpcPortCheckingHealthCheck struct {
+	*FakeHealthCheck
+}
+
+func (hc *grpcPortCheckingHealthCheck) AddTablet(tablet *topodatapb.Tablet) {
+	if !hasGRPCPort(tablet) {
+		return
+	}
+	hc.FakeHealthCheck.AddTablet(tablet)
+}
+
+func (hc *grpcPortCheckingHealthCheck) ReplaceTablet(old, new *topodatapb.Tablet) {
+	hc.RemoveTablet(old)
+	hc.AddTablet(new)
+}
+
 // TestNoRefreshKnownRetriesTabletWithoutGRPCPort covers a tablet that is first seen while
 // vttablet is shutting down: TabletManager.Close() clears the hostname and port map in topo,
 // so HealthCheck.AddTablet skips it. With refreshKnownTablets turned off, the TopologyWatcher
@@ -680,7 +698,7 @@ func TestNoRefreshKnownRetriesTabletWithoutGRPCPort(t *testing.T) {
 
 	ts := memorytopo.NewServer(ctx, "aa")
 	defer ts.Close()
-	fhc := NewFakeHealthCheck(nil)
+	fhc := &grpcPortCheckingHealthCheck{FakeHealthCheck: NewFakeHealthCheck(nil)}
 	defer fhc.Close()
 	tw := NewTopologyWatcher(context.Background(), ts, fhc, nil, "aa", 10*time.Minute, false /*refreshKnownTablets*/)
 
@@ -719,6 +737,8 @@ func TestNoRefreshKnownRetriesTabletWithoutGRPCPort(t *testing.T) {
 
 	tw.loadTablets()
 	assertOps(map[string]int64{"ListTablets": 1, "AddTablet": 1})
+	// Like HealthCheckImpl, the healthcheck skips the tablet because it has no grpc port.
+	assert.Empty(t, fhc.GetAllTablets())
 
 	// A record that stays without a grpc port is re-read on each refresh, but must not churn the healthcheck.
 	tw.loadTablets()
