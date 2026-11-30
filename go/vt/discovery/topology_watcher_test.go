@@ -707,7 +707,23 @@ func TestNoRefreshKnownRetriesTabletWithoutGRPCPort(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	assertOps := func(want map[string]int64) {
+		t.Helper()
+		got := topologyWatcherOperations.Counts()
+		for _, op := range []string{"ListTablets", "AddTablet", "ReplaceTablet", "RemoveTablet"} {
+			assert.Equal(t, want[op], got[op], "unexpected %s count", op)
+		}
+		topologyWatcherOperations.ZeroAll()
+	}
+	topologyWatcherOperations.ZeroAll()
+
 	tw.loadTablets()
+	assertOps(map[string]int64{"ListTablets": 1, "AddTablet": 1})
+
+	// A record that stays without a grpc port is re-read on each refresh, but must not churn the healthcheck.
+	tw.loadTablets()
+	tw.loadTablets()
+	assertOps(map[string]int64{"ListTablets": 2})
 
 	// Simulate vttablet restarting and re-publishing its tablet record.
 	_, err = ts.UpdateTabletFields(context.Background(), tablet.Alias, func(t *topodatapb.Tablet) error {
@@ -717,7 +733,9 @@ func TestNoRefreshKnownRetriesTabletWithoutGRPCPort(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	// Recovery goes through ReplaceTablet (a RemoveTablet of the never-added record, then AddTablet).
 	tw.loadTablets()
+	assertOps(map[string]int64{"ListTablets": 1, "ReplaceTablet": 1})
 
 	allTablets := fhc.GetAllTablets()
 	assert.Len(t, allTablets, 1)
