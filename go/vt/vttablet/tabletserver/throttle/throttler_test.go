@@ -498,8 +498,8 @@ func TestPendingThrottlerConfig(t *testing.T) {
 		// Two configs arrive while Operate is busy.
 		release := make(chan struct{})
 		runSerialFunction(t, t.Context(), throttler, func(context.Context) { <-release })
-		throttler.WatchSrvKeyspaceCallback(srvKeyspace(2), nil)
-		throttler.WatchSrvKeyspaceCallback(srvKeyspace(3), nil)
+		throttler.WatchSrvKeyspaceCallback(t.Context(), srvKeyspace(2), nil)
+		throttler.WatchSrvKeyspaceCallback(t.Context(), srvKeyspace(3), nil)
 		close(release)
 
 		assert.Eventually(t, func() bool {
@@ -524,11 +524,11 @@ func TestPendingThrottlerConfig(t *testing.T) {
 		// The throttler reads as enabled, as when WatchSrvKeyspaceCallback runs right before the Disable, and the
 		// Operate exited without reading the config.
 		throttler.isEnabled.Store(true)
-		throttler.WatchSrvKeyspaceCallback(srvKeyspace(2), nil)
+		throttler.WatchSrvKeyspaceCallback(t.Context(), srvKeyspace(2), nil)
 		throttler.isEnabled.Store(false)
 
 		// The throttler is disabled, so it applies this config directly, and starts the next Operate.
-		throttler.WatchSrvKeyspaceCallback(srvKeyspace(3), nil)
+		throttler.WatchSrvKeyspaceCallback(t.Context(), srvKeyspace(3), nil)
 		assert.Equal(t, float64(3), throttler.GetMetricsThreshold())
 		assert.True(t, throttler.IsEnabled())
 		assert.Never(t, func() bool {
@@ -540,7 +540,7 @@ func TestPendingThrottlerConfig(t *testing.T) {
 
 		// The throttler reads as enabled, and Close disables it before Operate applies the config.
 		throttler.isEnabled.Store(true)
-		throttler.WatchSrvKeyspaceCallback(srvKeyspace(2), nil)
+		throttler.WatchSrvKeyspaceCallback(t.Context(), srvKeyspace(2), nil)
 		throttler.isEnabled.Store(false)
 		operateCtx, cancel := context.WithCancel(t.Context())
 		cancel()
@@ -562,7 +562,7 @@ func TestPendingThrottlerConfig(t *testing.T) {
 		throttler.initMutex.Lock()
 		var returned atomic.Bool
 		go func() {
-			throttler.WatchSrvKeyspaceCallback(&topodatapb.SrvKeyspace{ThrottlerConfig: &topodatapb.ThrottlerConfig{Threshold: 4}}, nil)
+			throttler.WatchSrvKeyspaceCallback(t.Context(), &topodatapb.SrvKeyspace{ThrottlerConfig: &topodatapb.ThrottlerConfig{Threshold: 4}}, nil)
 			returned.Store(true)
 		}()
 		assert.Never(t, returned.Load, time.Second, 10*time.Millisecond, "the config didn't wait for the one that Operate applies")
@@ -1546,7 +1546,7 @@ func newMemoryTopoThrottler(t *testing.T) (*Throttler, *topo.Server) {
 	env := tabletenv.NewEnv(vtenv.NewTestEnv(), cfg, t.Name())
 	srvTopoServer := srvtopo.NewResilientServer(ctx, ts, stats.NewCountersWithSingleLabel("", "", "Operation"))
 	tabletTypeFunc := func() topodatapb.TabletType { return topodatapb.TabletType_REPLICA }
-	throttler := NewThrottler(env, srvTopoServer, ts, tabletAlias, &FakeHeartbeatWriter{}, tabletTypeFunc, t.Name())
+	throttler := NewThrottler(env, srvTopoServer, ts, tabletAlias, &FakeHeartbeatWriter{}, tabletTypeFunc)
 	throttler.InitDBConfig("ks", "0")
 	t.Cleanup(throttler.Close)
 	return throttler, ts
@@ -1628,16 +1628,13 @@ func TestSrvKeyspaceListenerOfClosedThrottler(t *testing.T) {
 	runSerialFunction(t, t.Context(), throttler, func(context.Context) { <-release })
 	assert.True(t, reopenedListener(srvKeyspace(9), nil))
 	throttler.Close()
-	assert.Never(t, func() bool {
-		select {
-		case <-throttler.throttlerConfigChan:
-			return true
-		default:
-			return false
-		}
-	}, time.Second, 10*time.Millisecond, "the change that the listener passed on outlived Close")
+	// slack-22.0 backport note: with vitessio#21899 the listener leaves the change in pendingThrottlerConfig and only
+	// signals the Operate's own channel, so the signal itself may still be buffered; what must not outlive Close is
+	// the pending change, and the released Operate must not apply it.
+	assert.Nil(t, throttler.pendingThrottlerConfig, "the change that the listener passed on outlived Close")
 	releaseOperate()
 	wg.Wait()
+	assert.Equal(t, 6.0, throttler.GetMetricsThreshold(), "the Operate loop applied the change after Close")
 }
 
 // readBlockingTopoServer is a topo server whose first GetSrvKeyspace closes reading, and returns srvKeyspace once
