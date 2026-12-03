@@ -126,29 +126,8 @@ var (
 type throttlerTopoService interface {
 	GetTablet(ctx context.Context, alias *topodatapb.TabletAlias) (*topo.TabletInfo, error)
 	GetShard(ctx context.Context, keyspace, shard string) (*topo.ShardInfo, error)
-	FindAllTabletAliasesInShard(ctx context.Context, keyspace, shard string) ([]*topodatapb.TabletAlias, error)
+	GetTabletsByShard(ctx context.Context, keyspace, shard string) ([]*topo.TabletInfo, error)
 	GetSrvKeyspace(ctx context.Context, cell, keyspace string) (*topodatapb.SrvKeyspace, error)
-}
-
-// throttlerTopoServer is the throttlerTopoService of a topo.Server. It reads tablet records through the
-// server's StaleTolerantView: the tablets they list only decide which tablets the throttler probes, and
-// --topo-cell-info-cache-ttl then saves a global CellInfo read per cell and per tablet on each inventory
-// refresh.
-type throttlerTopoServer struct {
-	*topo.Server
-	view *topo.StaleTolerantView
-}
-
-func newThrottlerTopoServer(ts *topo.Server) throttlerTopoServer {
-	return throttlerTopoServer{Server: ts, view: ts.StaleTolerantView()}
-}
-
-func (s throttlerTopoServer) GetTablet(ctx context.Context, alias *topodatapb.TabletAlias) (*topo.TabletInfo, error) {
-	return s.view.GetTablet(ctx, alias)
-}
-
-func (s throttlerTopoServer) FindAllTabletAliasesInShard(ctx context.Context, keyspace, shard string) ([]*topodatapb.TabletAlias, error) {
-	return s.view.FindAllTabletAliasesInShard(ctx, keyspace, shard)
 }
 
 // Throttler is the main entity in the throttling mechanism. This service runs, probes, collects data,
@@ -257,7 +236,7 @@ func NewThrottler(env tabletenv.Env, srvTopoServer srvtopo.Server, ts *topo.Serv
 		env:             env,
 		tabletTypeFunc:  tabletTypeFunc,
 		srvTopoServer:   srvTopoServer,
-		ts:              newThrottlerTopoServer(ts),
+		ts:              ts,
 		heartbeatWriter: heartbeatWriter,
 		pool: connpool.NewPool(env, "ThrottlerPool", tabletenv.ConnPoolConfig{
 			Size:        2,
@@ -1213,17 +1192,15 @@ func (throttler *Throttler) refreshInventory(ctx context.Context) error {
 		ctx, cancel := context.WithTimeout(ctx, inventoryRefreshInterval)
 		defer cancel()
 
-		tabletAliases, err := throttler.ts.FindAllTabletAliasesInShard(ctx, throttler.keyspace, throttler.shard)
+		// One read of the shard's tablets: it reads each cell's CellInfo
+		// once, rather than once per tablet record as GetTablet does.
+		tablets, err := throttler.ts.GetTabletsByShard(ctx, throttler.keyspace, throttler.shard)
 		if err != nil {
 			return err
 		}
-		for _, tabletAlias := range tabletAliases {
-			tablet, err := throttler.ts.GetTablet(ctx, tabletAlias)
-			if err != nil {
-				return err
-			}
+		for _, tablet := range tablets {
 			if throttler.throttleTabletTypesMap[tablet.Type] {
-				addProbe(topoproto.TabletAliasString(tabletAlias), tablet.Tablet, base.ShardScope, &clusterSettingsCopy, clusterProbes.TabletProbes)
+				addProbe(topoproto.TabletAliasString(tablet.Alias), tablet.Tablet, base.ShardScope, &clusterSettingsCopy, clusterProbes.TabletProbes)
 			}
 		}
 
