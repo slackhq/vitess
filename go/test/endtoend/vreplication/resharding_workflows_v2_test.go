@@ -350,7 +350,7 @@ func TestBasicV2Workflows(t *testing.T) {
 	extraVTTabletArgs = []string{
 		parallelInsertWorkers,
 		// The Reshard test runs Online DDL migrations and waits for them: have the executor pick them up at once.
-		"--migration-check-interval=1s",
+		"--migration_check_interval=1s",
 	}
 	defer func() {
 		defaultRdonly = 0
