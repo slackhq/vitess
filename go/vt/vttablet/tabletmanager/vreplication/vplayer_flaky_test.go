@@ -35,7 +35,6 @@ import (
 
 	"vitess.io/vitess/go/mysql/replication"
 	"vitess.io/vitess/go/sqltypes"
-	"vitess.io/vitess/go/stats"
 	"vitess.io/vitess/go/vt/binlog/binlogplayer"
 	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/logutil"
@@ -3943,13 +3942,8 @@ func drainDBQueries() {
 func TestPlayerNoStallWhileThrottled(t *testing.T) {
 	defer deleteTablet(addTablet(100))
 	// slack-22.0 backport: recording a throttle increments
-	// globalStats.ThrottledCount, which the engine tests leave nil when they
-	// replace globalStats with an empty vrStats. Upstream main guards this
-	// with setGlobalThrottledCount (vitessio#21851), which 22 lacks.
-	if globalStats.ThrottledCount == nil {
-		globalStats.ThrottledCount = stats.NewCounter("", "")
-		t.Cleanup(func() { globalStats.ThrottledCount = nil })
-	}
+	// globalStats.ThrottledCount, which the engine tests leave nil.
+	setGlobalThrottledCount(t)
 
 	// Capture the error log so we can assert the stall message is absent.
 	ole := log.Errorf
