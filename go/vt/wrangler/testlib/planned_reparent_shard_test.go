@@ -649,7 +649,10 @@ func TestPlannedReparentShardRelayLogError(t *testing.T) {
 		"START REPLICA",
 	}
 	goodReplica1.StartActionLoop(t, wr)
-	goodReplica1.FakeMysqlDaemon.StopReplicationError = errors.New("Replica failed to initialize relay log info structure from the repository")
+	// The source is unchanged, so SetReplicationSource stops only the IO thread.
+	goodReplica1.FakeMysqlDaemon.ExecuteSuperQueryErrorMap = map[string]error{
+		"STOP REPLICA IO_THREAD": errors.New("Replica failed to initialize relay log info structure from the repository"),
+	}
 	defer goodReplica1.StopActionLoop(t)
 
 	// run PlannedReparentShard
@@ -728,8 +731,8 @@ func TestPlannedReparentShardRelayLogErrorStartReplication(t *testing.T) {
 		"FAKE SET SOURCE",
 		"START REPLICA",
 		// In SetReplicationSource, we find that the source host and port was already set correctly,
-		// So we try to stop and start replication. The first STOP REPLICA comes from there
-		"STOP REPLICA",
+		// so we restart only the IO thread. STOP REPLICA IO_THREAD comes from there.
+		"STOP REPLICA IO_THREAD",
 		// During the START REPLICA call, we find a relay log error, so we try to restart replication.
 		"STOP REPLICA",
 		"RESET REPLICA",
@@ -846,8 +849,8 @@ func TestPlannedReparentShardPromoteReplicaFail(t *testing.T) {
 		"STOP REPLICA",
 		"FAKE SET SOURCE",
 		"START REPLICA",
-		// extra SetReplicationSource call due to retry
-		"STOP REPLICA",
+		// extra SetReplicationSource call due to retry; the source is unchanged
+		"STOP REPLICA IO_THREAD",
 		"START REPLICA",
 	}
 	goodReplica1.StartActionLoop(t, wr)
@@ -948,7 +951,8 @@ func TestPlannedReparentShardSamePrimary(t *testing.T) {
 		"STOP REPLICA",
 		"FAKE SET SOURCE",
 		"START REPLICA",
-		"STOP REPLICA",
+		// The source is unchanged, so only the IO thread is restarted.
+		"STOP REPLICA IO_THREAD",
 		"START REPLICA",
 	}
 	goodReplica1.StartActionLoop(t, wr)
