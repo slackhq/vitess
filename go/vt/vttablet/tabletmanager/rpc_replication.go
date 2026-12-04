@@ -1041,9 +1041,13 @@ func (tm *TabletManager) setReplicationSourceLocked(ctx context.Context, parentA
 			}
 		}
 	} else if shouldbeReplicating {
-		// The address is correct. We need to restart replication so that any semi-sync changes if any
-		// are taken into account
-		if err := tm.MysqlDaemon.StopReplication(ctx, tm.hookExtraEnv()); err != nil {
+		// The address is correct. Restart only the receiver (IO thread) so a semi-sync
+		// change takes effect; the applier doesn't need to stop. START REPLICA starts
+		// only threads that aren't running, so a stopped SQL thread is still started.
+		// Do not stop a running MTS applier here: a full STOP REPLICA while the
+		// coordinator is dispatching can double-free an event held in curr_group_da
+		// (MySQL's Log_event::apply_event reads rli->abort_slave twice).
+		if err := tm.MysqlDaemon.StopIOThread(ctx); err != nil {
 			if err := tm.handleRelayLogError(ctx, err); err != nil {
 				return err
 			}
@@ -1313,10 +1317,11 @@ func (tm *TabletManager) fixSemiSyncAndReplication(ctx context.Context, tabletTy
 		return nil
 	}
 
-	// We need to restart replication
-	log.Infof("Restarting replication for semi-sync flag change to take effect from %v to %v", acking, shouldAck)
-	if err := tm.MysqlDaemon.StopReplication(ctx, tm.hookExtraEnv()); err != nil {
-		return vterrors.Wrap(err, "failed to StopReplication")
+	// Semi-sync is negotiated by the receiver when it connects, so restarting
+	// the IO thread is enough; the applier keeps running.
+	log.Infof("Restarting replication receiver for semi-sync flag change to take effect from %t to %t", acking, shouldAck)
+	if err := tm.MysqlDaemon.StopIOThread(ctx); err != nil {
+		return vterrors.Wrap(err, "failed to StopIOThread")
 	}
 	if err := tm.MysqlDaemon.StartReplication(ctx, tm.hookExtraEnv()); err != nil {
 		return vterrors.Wrap(err, "failed to StartReplication")
