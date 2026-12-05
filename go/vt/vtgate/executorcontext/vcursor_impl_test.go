@@ -264,8 +264,11 @@ func TestFirstSortedKeyspace(t *testing.T) {
 	require.Equal(t, ks3Schema.Keyspace, ks)
 }
 
-// TestSetExecQueryTimeout tests the SetExecQueryTimeout method.
-// Validates the timeout value is set based on override rule.
+// TestSetExecQueryTimeout checks that the statement's timeout is the
+// QUERY_TIMEOUT_MS directive, otherwise the session's or the default query
+// timeout, and that the calls to vttablet send it without the session keeping
+// it. A statement that VTGate runs on another statement's behalf takes the
+// other statement's timeout, or none, instead.
 func TestSetExecQueryTimeout(t *testing.T) {
 	safeSession := NewSafeSession(nil)
 	vc, err := NewVCursorImpl(safeSession, sqlparser.MarginComments{}, nil, nil, nil, &vindexes.VSchema{}, nil, nil, fakeObserver{}, VCursorConfig{
@@ -274,39 +277,70 @@ func TestSetExecQueryTimeout(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	vc.SetExecQueryTimeout(nil)
+	// sentTimeout applies the directive to the statement and returns the
+	// timeout that its calls to vttablet send.
+	sentTimeout := func(timeout *int) *querypb.ExecuteOptions_AuthoritativeTimeout {
+		t.Helper()
+		vc.SetExecQueryTimeout(timeout)
+		vc.SetStatementOptions(t.Context(), sqlparser.QueryHints{Timeout: timeout})
+		require.Nil(t, safeSession.GetOptions().GetTimeout(), "the session kept the timeout")
+		options := ExecuteOptions(WithStatementOptions(t.Context(), vc.StatementOptions()), safeSession)
+		if options.GetTimeout() == nil {
+			return nil
+		}
+		return options.Timeout.(*querypb.ExecuteOptions_AuthoritativeTimeout)
+	}
+
+	timeout := sentTimeout(nil)
 	require.Equal(t, 20*time.Millisecond, vc.queryTimeout)
-	require.NotNil(t, safeSession.Options.Timeout)
-	require.EqualValues(t, 20, safeSession.Options.GetAuthoritativeTimeout())
+	require.NotNil(t, timeout)
+	require.EqualValues(t, 20, timeout.AuthoritativeTimeout)
 
 	// session timeout
 	safeSession.SetQueryTimeout(40)
-	vc.SetExecQueryTimeout(nil)
+	timeout = sentTimeout(nil)
 	require.Equal(t, 40*time.Millisecond, vc.queryTimeout)
-	require.NotNil(t, safeSession.Options.Timeout)
-	require.EqualValues(t, 40, safeSession.Options.GetAuthoritativeTimeout())
+	require.NotNil(t, timeout)
+	require.EqualValues(t, 40, timeout.AuthoritativeTimeout)
 
 	// query hint timeout
 	timeoutQueryHint := 60
-	vc.SetExecQueryTimeout(&timeoutQueryHint)
+	timeout = sentTimeout(&timeoutQueryHint)
 	require.Equal(t, 60*time.Millisecond, vc.queryTimeout)
-	require.NotNil(t, safeSession.Options.Timeout)
-	require.EqualValues(t, 60, safeSession.Options.GetAuthoritativeTimeout())
+	require.NotNil(t, timeout)
+	require.EqualValues(t, 60, timeout.AuthoritativeTimeout)
 
 	// query hint timeout - infinite
 	timeoutQueryHint = 0
-	vc.SetExecQueryTimeout(&timeoutQueryHint)
+	timeout = sentTimeout(&timeoutQueryHint)
 	require.Equal(t, 0*time.Millisecond, vc.queryTimeout)
-	require.NotNil(t, safeSession.Options.Timeout)
-	require.EqualValues(t, 0, safeSession.Options.GetAuthoritativeTimeout())
+	require.NotNil(t, timeout)
+	require.EqualValues(t, 0, timeout.AuthoritativeTimeout)
 
 	// reset flag timeout
 	vc.config.QueryTimeout = 0
 	safeSession.SetQueryTimeout(0)
-	vc.SetExecQueryTimeout(nil)
+	timeout = sentTimeout(nil)
 	require.Equal(t, 0*time.Millisecond, vc.queryTimeout)
-	// this should be reset.
-	require.Nil(t, safeSession.Options.Timeout)
+	require.Nil(t, timeout)
+
+	// A statement that VTGate runs on another statement's behalf, such as a
+	// lookup vindex query, runs with the other statement's timeout rather
+	// than a shorter default.
+	vc.config.QueryTimeout = 20
+	outerTimeout := int64(1000)
+	outer := &StatementOptions{timeout: &outerTimeout}
+	vc.SetExecQueryTimeout(nil)
+	require.Equal(t, 20*time.Millisecond, vc.queryTimeout)
+	vc.SetStatementOptions(WithStatementOptions(t.Context(), outer), sqlparser.QueryHints{})
+	require.Equal(t, time.Second, vc.queryTimeout)
+
+	// The revert of a statement whose context is done runs without the
+	// statement's timeout, and without the default.
+	vc.SetExecQueryTimeout(nil)
+	require.Equal(t, 20*time.Millisecond, vc.queryTimeout)
+	vc.SetStatementOptions(WithStatementOptions(t.Context(), outer.WithoutTimeout()), sqlparser.QueryHints{})
+	require.Equal(t, 0*time.Millisecond, vc.queryTimeout)
 }
 
 func TestRecordMirrorStats(t *testing.T) {
@@ -440,3 +474,60 @@ func (f fakeObserver) Observe(*sqltypes.Result) {
 }
 
 var _ ResultsObserver = (*fakeObserver)(nil)
+
+// TestSetStatementOptionsPriority checks that a statement priority outside the
+// valid range is ignored, and that the session doesn't keep it.
+func TestSetStatementOptionsPriority(t *testing.T) {
+	tests := []struct {
+		name         string
+		priority     string
+		wantPriority string
+	}{
+		{
+			name:         "empty priority",
+			priority:     "",
+			wantPriority: "",
+		},
+		{
+			name:         "priority 0",
+			priority:     "0",
+			wantPriority: "0",
+		},
+		{
+			name:         "priority 50",
+			priority:     "50",
+			wantPriority: "50",
+		},
+		{
+			name:         "priority 100",
+			priority:     "100",
+			wantPriority: "100",
+		},
+		{
+			name:         "negative priority ignored",
+			priority:     "-10",
+			wantPriority: "",
+		},
+		{
+			name:         "priority above max ignored",
+			priority:     "999",
+			wantPriority: "",
+		},
+		{
+			name:         "invalid priority ignored",
+			priority:     "not_a_number",
+			wantPriority: "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			vc := &VCursorImpl{
+				SafeSession: NewSafeSession(&vtgatepb.Session{}),
+			}
+			vc.SetStatementOptions(t.Context(), sqlparser.QueryHints{Priority: tc.priority})
+			require.Equal(t, tc.wantPriority, vc.StatementOptions().Priority)
+			require.Nil(t, vc.SafeSession.Options)
+		})
+	}
+}

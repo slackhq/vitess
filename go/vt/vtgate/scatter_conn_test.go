@@ -200,11 +200,13 @@ func TestFetchLastInsertIDResets(t *testing.T) {
 			_, errs := sc.ExecuteMultiShard(ctx, nil, rss, queries, session, true /*autocommit*/, false, nullResultsObserver{}, tt.fetchLastInsertID)
 			require.NoError(t, vterrors.Aggregate(errs))
 
+			// The shared session options must not be mutated by the call; the
+			// requested FetchLastInsertId travels on a per-call copy instead.
 			if tt.expectSessionNil {
 				assert.Nil(t, session.Options)
 			} else {
 				assert.NotNil(t, session.Options)
-				assert.Equal(t, tt.fetchLastInsertID, session.Options.FetchLastInsertId)
+				assert.False(t, session.Options.FetchLastInsertId)
 			}
 
 			if tt.expectFetchLastID == nil {
