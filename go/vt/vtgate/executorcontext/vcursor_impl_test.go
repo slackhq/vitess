@@ -475,8 +475,8 @@ func (f fakeObserver) Observe(*sqltypes.Result) {
 
 var _ ResultsObserver = (*fakeObserver)(nil)
 
-// TestSetStatementOptionsPriority checks that the statement's priority is
-// clamped to the valid range, and that the session doesn't keep it.
+// TestSetStatementOptionsPriority checks that a statement priority outside the
+// valid range is ignored, and that the session doesn't keep it.
 func TestSetStatementOptionsPriority(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -504,14 +504,14 @@ func TestSetStatementOptionsPriority(t *testing.T) {
 			wantPriority: "100",
 		},
 		{
-			name:         "negative priority clamped to 0",
+			name:         "negative priority ignored",
 			priority:     "-10",
-			wantPriority: "0",
+			wantPriority: "",
 		},
 		{
-			name:         "priority above max clamped to 100",
+			name:         "priority above max ignored",
 			priority:     "999",
-			wantPriority: "100",
+			wantPriority: "",
 		},
 		{
 			name:         "invalid priority ignored",

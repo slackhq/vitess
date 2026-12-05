@@ -1999,6 +1999,44 @@ func TestNestedStatementsKeepStatementOptions(t *testing.T) {
 	}
 }
 
+// TestRevertAfterCanceledStatementDropsTimeout checks that a revert on a
+// canceled context keeps the statement's options except its timeout.
+func TestRevertAfterCanceledStatementDropsTimeout(t *testing.T) {
+	executor, sbc1, sbc2, _, ctx := createExecutorEnv(t)
+	session := econtext.NewSafeSession(&vtgatepb.Session{TargetString: "@primary"})
+	_, err := executorExecSession(ctx, executor, session, "begin", nil)
+	require.NoError(t, err)
+	_, err = executorExecSession(ctx, executor, session, "update user set a = 2", nil)
+	require.NoError(t, err)
+	session.SetSavepoint("sp")
+	session.SetRollbackCommand()
+	for _, sbc := range []*sandboxconn.SandboxConn{sbc1, sbc2} {
+		sbc.Queries = nil
+		sbc.Options = nil
+	}
+
+	timeout := 10000
+	vc := &econtext.VCursorImpl{SafeSession: session}
+	vc.SetStatementOptions(ctx, sqlparser.QueryHints{Workload: "load", Priority: "50", Timeout: &timeout})
+	canceledCtx, cancel := context.WithCancel(econtext.WithStatementOptions(ctx, vc.StatementOptions()))
+	cancel()
+	logStats := logstats.NewLogStats(ctx, "Test", "", "", nil, streamlog.NewQueryLogConfigForTest())
+
+	err = executor.rollbackPartialExec(canceledCtx, session, nil, logStats)
+	require.ErrorContains(t, err, vterrors.RevertedPartialExec)
+
+	for _, sbc := range []*sandboxconn.SandboxConn{sbc1, sbc2} {
+		queries := sbc.GetQueries()
+		require.Len(t, queries, 1)
+		require.Equal(t, "rollback to sp", queries[0].Sql)
+		require.Len(t, sbc.Options, 1)
+		options := sbc.Options[0]
+		assert.Equal(t, "load", options.GetWorkloadName())
+		assert.Equal(t, "50", options.GetPriority())
+		assert.Nil(t, options.GetTimeout())
+	}
+}
+
 // TestCachedPlanUsesRequestHints checks that a request that finds its plan in
 // the cache uses its own comment directives and SQL, not those of the request
 // that built the plan. Requests that share a plan have the same directives

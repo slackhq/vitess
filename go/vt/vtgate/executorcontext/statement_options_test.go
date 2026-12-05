@@ -83,13 +83,13 @@ func TestExecuteOptions(t *testing.T) {
 		{
 			name:           "session priority above the range",
 			sessionOptions: &querypb.ExecuteOptions{Priority: "500"},
-			want:           &querypb.ExecuteOptions{Priority: "100"},
+			want:           &querypb.ExecuteOptions{},
 		},
 		{
 			name:           "session priority below the range",
 			sessionOptions: &querypb.ExecuteOptions{Priority: "-5"},
 			stmtOptions:    &StatementOptions{},
-			want:           &querypb.ExecuteOptions{Priority: "0"},
+			want:           &querypb.ExecuteOptions{},
 		},
 		{
 			name:           "session priority that isn't a number",

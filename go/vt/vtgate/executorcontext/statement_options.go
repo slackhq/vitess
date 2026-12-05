@@ -101,18 +101,16 @@ func ExecuteOptions(ctx context.Context, session *SafeSession) *querypb.ExecuteO
 	return options
 }
 
-// normalizePriority returns priority clamped to the range that vttablet
-// accepts, or "" if it can't be parsed as an int.
+// normalizePriority returns priority, or "" if it isn't an int in the range
+// that vttablet accepts. An out-of-range value isn't clamped: on this fork 0
+// is Snake's undroppable priority, so "" leaves it to vttablet's default.
 func normalizePriority(priority string) string {
 	if priority == "" {
 		return ""
 	}
 	p, err := strconv.Atoi(priority)
-	if err != nil {
+	if err != nil || p < 0 || p > sqlparser.MaxPriorityValue {
 		return ""
-	}
-	if clamped := max(0, min(p, sqlparser.MaxPriorityValue)); clamped != p {
-		return strconv.Itoa(clamped)
 	}
 	return priority
 }
