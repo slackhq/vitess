@@ -230,8 +230,14 @@ func (stc *ScatterConn) executeMultiShard(
 		go stc.runLockQuery(ctx, session)
 	}
 
-	if session.Options != nil {
-		session.Options.FetchLastInsertId = fetchLastInsertID
+	// Build a per-call copy of the execute options carrying the statement's
+	// options and the requested FetchLastInsertId. Mutating the shared session
+	// options in place races with concurrent sources marshalling them (e.g. a
+	// streamed UNION runs each source through its own StreamExecuteMulti
+	// against the same session).
+	callOptions := econtext.ExecuteOptions(ctx, session)
+	if callOptions != nil {
+		callOptions.FetchLastInsertId = fetchLastInsertID
 	}
 
 	return stc.multiGoTransaction(
@@ -251,9 +257,7 @@ func (stc *ScatterConn) executeMultiShard(
 			transactionID := info.transactionID
 			reservedID := info.reservedID
 
-			if session != nil && session.Session != nil {
-				opts = session.Session.Options
-			}
+			opts = callOptions
 
 			if opts == nil && fetchLastInsertID {
 				opts = &querypb.ExecuteOptions{FetchLastInsertId: fetchLastInsertID}
@@ -453,8 +457,14 @@ func (stc *ScatterConn) StreamExecuteMulti(
 		return callback(reply)
 	}
 
-	if session.Options != nil {
-		session.Options.FetchLastInsertId = fetchLastInsertID
+	// Build a per-call copy of the execute options carrying the statement's
+	// options and the requested FetchLastInsertId. Mutating the shared session
+	// options in place races with concurrent sources marshalling them (e.g. a
+	// streamed UNION runs each source through its own StreamExecuteMulti
+	// against the same session).
+	callOptions := econtext.ExecuteOptions(ctx, session)
+	if callOptions != nil {
+		callOptions.FetchLastInsertId = fetchLastInsertID
 	}
 
 	allErrors := stc.multiGoTransaction(
@@ -473,9 +483,7 @@ func (stc *ScatterConn) StreamExecuteMulti(
 			transactionID := info.transactionID
 			reservedID := info.reservedID
 
-			if session != nil && session.Session != nil {
-				opts = session.Session.Options
-			}
+			opts = callOptions
 
 			if opts == nil && fetchLastInsertID {
 				opts = &querypb.ExecuteOptions{FetchLastInsertId: fetchLastInsertID}
@@ -827,7 +835,7 @@ func (stc *ScatterConn) ExecuteLock(ctx context.Context, rs *srvtopo.ResolvedSha
 		return nil, vterrors.VT13001("session cannot be nil")
 	}
 
-	opts = session.Session.Options
+	opts = econtext.ExecuteOptions(ctx, session)
 	info, err := lockInfo(rs.Target, session, lockFuncType)
 	// Lock session is created on alphabetic sorted keyspace.
 	// This error will occur if the existing session target does not match the current target.
