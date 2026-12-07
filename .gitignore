@@ -87,3 +87,6 @@ report
 # plan test output
 /go/vt/vtgate/planbuilder/testdata/plan_test*
 /go/vt/vtgate/planbuilder/testdata/expected
+
+# Locally built vtgateproxy binary (accidentally committed in #540)
+/go/cmd/vtgateproxy/vtgateproxy
