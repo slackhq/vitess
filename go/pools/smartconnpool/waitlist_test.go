@@ -84,6 +84,30 @@ func (c testPoolConfig) LoadshedConfig(string) loadshed.SnakeConfig {
 	}
 }
 
+// defaultTimingPoolConfig runs Snake enabled with the tablet's default CoDel
+// timing: a 5ms target, an interval ratio of 20 (100ms interval) and a 100ms
+// minimum drop delay.
+type defaultTimingPoolConfig struct{}
+
+func (defaultTimingPoolConfig) LoadshedConfig(string) loadshed.SnakeConfig {
+	const (
+		target       = 5 * time.Millisecond
+		interval     = 20 * target
+		minDropDelay = 100 * time.Millisecond
+	)
+	return loadshed.SnakeConfig{
+		Mode: func() loadshed.Mode { return loadshed.ModeEnabled },
+		CoDel: loadshed.CoDelConfig{
+			IntervalNs:        func() int64 { return interval.Nanoseconds() },
+			InitialIntervalNs: func() int64 { return interval.Nanoseconds() },
+			TargetNs:          func() int64 { return target.Nanoseconds() },
+			InitialTargetNs:   func() int64 { return target.Nanoseconds() },
+			Exponent:          func() float64 { return 1 },
+			MinDropDelayNs:    func() int64 { return minDropDelay.Nanoseconds() },
+		},
+	}
+}
+
 type mutableTestPoolConfig struct {
 	mode atomic.Value
 }
@@ -498,6 +522,9 @@ func TestWaitlistDropTimerAndCancellationRace(t *testing.T) {
 		}, time.Second, time.Millisecond)
 
 		time.Sleep(2 * time.Millisecond)
+		wl.mu.Lock()
+		generation := wl.snake.LockedDropTimerGeneration()
+		wl.mu.Unlock()
 		var race sync.WaitGroup
 		race.Add(2)
 		go func() {
@@ -506,7 +533,7 @@ func TestWaitlistDropTimerAndCancellationRace(t *testing.T) {
 		}()
 		go func() {
 			defer race.Done()
-			wl.runDropTimer()
+			wl.runDropTimer(generation)
 		}()
 		race.Wait()
 

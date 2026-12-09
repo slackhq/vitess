@@ -30,7 +30,7 @@ type (
 	SnakeConfig struct {
 		CoDel            CoDelConfig
 		Mode             func() Mode
-		DropTimerFired   func()
+		DropTimerFired   func(generation uint64)
 		ShadowTimerFired func()
 	}
 
@@ -39,7 +39,13 @@ type (
 		q              *CoDelQueue[T]
 		dropTimer      *time.Timer
 		dropTimerArmed bool
-		// Kept separately from dropNextNs to measure scheduler delay.
+		// dropTimerGen identifies the armed timer. Stop cannot cancel a
+		// callback that is already waiting for the owner's mutex, so each
+		// callback carries the generation it was armed with and stale ones are
+		// ignored.
+		dropTimerGen uint64
+		// Kept separately from dropNextNs to measure scheduler delay, and to
+		// decide whether a new arm needs an earlier timer.
 		dropTimerExpectedNs int64
 		shadowTimer         *time.Timer
 		shadowTimerArmed    bool
@@ -303,14 +309,26 @@ func (s *Snake[T]) DroppingNanos() int64 {
 	return total
 }
 
+// lockedScheduleDropTimer makes sure a drop timer fires no later than delayNs
+// from now. An armed timer that is already due by then is kept: if it fires
+// before the next drop is due, LockedDropTimerFired re-arms it. An armed timer
+// that would fire later is replaced, so the backstop is never late.
 func (s *Snake[T]) lockedScheduleDropTimer(delayNs int64) {
+	dueNs := s.clockFunc() + delayNs
 	if s.dropTimerArmed {
-		return
+		if s.dropTimerExpectedNs <= dueNs {
+			return
+		}
+		s.lockedStopDropTimer()
 	}
+	s.dropTimerGen++
 	s.dropTimerArmed = true
-	s.dropTimerExpectedNs = s.clockFunc() + delayNs
-	if s.cfg.DropTimerFired != nil {
-		s.dropTimer = time.AfterFunc(time.Duration(delayNs)*time.Nanosecond, s.cfg.DropTimerFired)
+	s.dropTimerExpectedNs = dueNs
+	if fired := s.cfg.DropTimerFired; fired != nil {
+		generation := s.dropTimerGen
+		s.dropTimer = time.AfterFunc(time.Duration(delayNs)*time.Nanosecond, func() {
+			fired(generation)
+		})
 	}
 }
 
@@ -324,8 +342,18 @@ func (s *Snake[T]) lockedStopDropTimer() {
 	}
 }
 
-func (s *Snake[T]) LockedDropTimerFired() []T {
-	if !s.dropTimerArmed {
+// LockedDropTimerGeneration returns the generation of the most recently armed
+// drop timer. It requires the caller to hold the parent mutex.
+func (s *Snake[T]) LockedDropTimerGeneration() uint64 {
+	return s.dropTimerGen
+}
+
+// LockedDropTimerFired runs the backstop drop timer armed with generation. The
+// SnakeConfig.DropTimerFired callback receives that generation and must call
+// this with the parent mutex held. It is a no-op for a timer that was stopped
+// or replaced after its callback started.
+func (s *Snake[T]) LockedDropTimerFired(generation uint64) []T {
+	if !s.dropTimerArmed || generation != s.dropTimerGen {
 		return nil
 	}
 	s.dropTimerArmed = false
@@ -337,6 +365,10 @@ func (s *Snake[T]) LockedDropTimerFired() []T {
 	}
 	s.lockedObserveInitialTargetShadow(nil)
 	dropped := s.lockedEnqueueAdvance()
+	// The timer fires early when dropNextNs moved later after it was armed.
+	// lockedEnqueueAdvance does no work then, so re-arm here or no timer
+	// would be left for a stalled queue.
+	s.q.lockedEnsureDropTimer()
 	s.lockedObserveLengths()
 	s.lockedObserveDropping()
 	return s.droppedValues(dropped)

@@ -85,7 +85,9 @@ import (
 
     A droppable enqueue arms the timer immediately. The episode leaves count==1
     only by the control-law ramp (count++ per drop). The timer re-arms while
-    droppableLen>0 || count>1.
+    droppableLen>0 || count>1. A fire that arrives before dropNextNs (because
+    dropNextNs moved later after the timer was armed) re-arms without acting,
+    so an active episode always has a timer armed.
 
     Health condition (checked each easing timer fire):
       healthy := dropping=false
@@ -418,6 +420,20 @@ func (q *CoDelQueue[T]) lockedArmDropTimer() {
 	// Mark the episode active for this armed interval; the next timer fire
 	// re-evaluates health.
 	q.dropping = q.droppableLen > 0
+	q.lockedScheduleDropTimer()
+}
+
+// lockedEnsureDropTimer keeps the backstop invariant: while an episode is
+// active (dropNextNs != 0) and has work left (droppableLen > 0 || count > 1),
+// a drop timer is armed. Unlike lockedArmDropTimer it leaves the health state
+// alone, so it is safe to call when no interval boundary has passed.
+func (q *CoDelQueue[T]) lockedEnsureDropTimer() {
+	if q.dropNextNs != 0 && (q.droppableLen > 0 || q.count > 1) {
+		q.lockedScheduleDropTimer()
+	}
+}
+
+func (q *CoDelQueue[T]) lockedScheduleDropTimer() {
 	delay := max(q.dropNextNs-q.nowNs(), q.cfg.MinDropDelayNs())
 	q.scheduleDropTimer(delay)
 }

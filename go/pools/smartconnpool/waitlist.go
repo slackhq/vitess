@@ -332,11 +332,11 @@ func (wl *waitlist[C]) reject(waiters []*list.Element[waiter[C]]) {
 	}
 }
 
-func (wl *waitlist[C]) runDropTimer() {
+func (wl *waitlist[C]) runDropTimer(generation uint64) {
 	wl.mu.Lock()
 	dropped := wl.transitionLocked()
 	if wl.activeMode != loadshed.ModeOff {
-		dropped = append(dropped, wl.snake.LockedDropTimerFired()...)
+		dropped = append(dropped, wl.snake.LockedDropTimerFired(generation)...)
 	}
 	wl.mu.Unlock()
 	wl.reject(dropped)
