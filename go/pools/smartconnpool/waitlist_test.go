@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"vitess.io/vitess/go/list"
+	"vitess.io/vitess/go/race"
 	"vitess.io/vitess/go/stats"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/loadshed"
 )
@@ -136,7 +137,7 @@ func (c *mutableTestPoolConfig) setMode(mode loadshed.Mode) {
 
 func enqueueSnakeWaiter(wl *waitlist[*TestConn], value waiter[*TestConn]) *list.Element[waiter[*TestConn]] {
 	elem := &list.Element[waiter[*TestConn]]{Value: value}
-	wl.snake.EnqueueExisting(elem)
+	elem.Value.request, _ = wl.snake.EnqueueExisting(elem)
 	return elem
 }
 
@@ -765,10 +766,13 @@ func TestWaitlistCancellationAcrossQueueTransitions(t *testing.T) {
 	tests := []struct {
 		name string
 		from loadshed.Mode
+		via  []loadshed.Mode
 		to   loadshed.Mode
 	}{
 		{name: "legacy to snake", from: loadshed.ModeOff, to: loadshed.ModeShadow},
 		{name: "snake to legacy", from: loadshed.ModeShadow, to: loadshed.ModeOff},
+		{name: "snake round trip", from: loadshed.ModeShadow, via: []loadshed.Mode{loadshed.ModeOff}, to: loadshed.ModeEnabled},
+		{name: "legacy round trip", from: loadshed.ModeOff, via: []loadshed.Mode{loadshed.ModeEnabled, loadshed.ModeOff}, to: loadshed.ModeShadow},
 	}
 
 	for _, tt := range tests {
@@ -788,14 +792,54 @@ func TestWaitlistCancellationAcrossQueueTransitions(t *testing.T) {
 				return wl.numWaiting() == 1
 			}, 30*time.Second, time.Millisecond)
 
+			for _, mode := range tt.via {
+				config.setMode(mode)
+				wl.maybeStarvingCount()
+			}
 			config.setMode(tt.to)
 			cancel()
-			assert.ErrorIs(t, <-errs, context.Canceled)
+			assert.ErrorIs(t, receiveErr(t, errs), context.Canceled)
 			assert.Zero(t, wl.numWaiting())
 			assert.Zero(t, wl.list.Len())
 			assert.Zero(t, wl.snake.Len())
 		})
 	}
+}
+
+// A wave of context cancellations after a mode round trip must cost O(1) per
+// waiter. Every waiter here entered Snake, moved to the legacy list and moved
+// back, so none of them holds the request from its own enqueue.
+func TestWaitlistCancelAfterModeRoundTripIsConstantTime(t *testing.T) {
+	n := 50_000
+	if race.Enabled {
+		n = 20_000
+	}
+	config := newMutableTestPoolConfig(loadshed.ModeShadow)
+	wl := waitlist[*TestConn]{}
+	wl.init("ConnPool", config)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	errs := waitlistWaiters(&wl, ctx, make(chan struct{}), n, 0, false)
+	require.Eventually(t, func() bool {
+		return wl.numWaiting() == n
+	}, time.Minute, time.Millisecond)
+
+	for _, mode := range []loadshed.Mode{loadshed.ModeOff, loadshed.ModeEnabled} {
+		config.setMode(mode)
+		wl.maybeStarvingCount()
+	}
+	require.Equal(t, n, wl.snake.Len())
+
+	start := time.Now()
+	cancel()
+	for range n {
+		require.ErrorIs(t, receiveErr(t, errs), context.Canceled)
+	}
+	elapsed := time.Since(start)
+	t.Logf("cancelled %d migrated waiters in %v", n, elapsed)
+	assert.Zero(t, wl.numWaiting())
+	assert.Less(t, elapsed, time.Second)
 }
 
 func TestWaitlistSnakeCancelVsConnectionHandoff(t *testing.T) {

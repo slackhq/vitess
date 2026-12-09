@@ -55,6 +55,11 @@ type waiter[C Connection] struct {
 	err  error
 	// age is the amount of cycles this client has been on the waitlist
 	age uint32
+	// request is this waiter's entry in Snake while Snake holds it, so that
+	// cancellation is O(1). It is set on every insertion into Snake, including
+	// when a mode change moves the waiter in from the legacy list. Only
+	// accessed with the waitlist mutex held.
+	request *loadshed.Request[*list.Element[waiter[C]]]
 }
 
 type waitlistQueues[C Connection] struct {
@@ -90,7 +95,6 @@ func (wl *waitlist[C]) waitForConn(ctx context.Context, setting *Setting, closeC
 	defer wl.nodes.Put(elem)
 
 	elem.Value = waiter[C]{conn: elem.Value.conn, setting: setting}
-	var request *loadshed.Request[*list.Element[waiter[C]]]
 
 	// Fast path: reject early using an atomic read of the list length to avoid
 	// contending on the mutex under high query rates. This is racy — the count
@@ -138,8 +142,8 @@ func (wl *waitlist[C]) waitForConn(ctx context.Context, setting *Setting, closeC
 	if wl.activeMode == loadshed.ModeOff {
 		wl.list.PushBackValue(elem)
 	} else {
-		var newlyDropped []*list.Element[waiter[C]]
-		request, newlyDropped = wl.snake.Enqueue(elem)
+		request, newlyDropped := wl.snake.Enqueue(elem)
+		elem.Value.request = request
 		dropped = append(dropped, newlyDropped...)
 	}
 	wl.mu.Unlock()
@@ -153,7 +157,7 @@ func (wl *waitlist[C]) waitForConn(ctx context.Context, setting *Setting, closeC
 		wl.mu.Lock()
 		dropped := wl.transitionLocked()
 		// Try to find and remove ourselves from the list.
-		removed = wl.cancelLocked(elem, request)
+		removed = wl.cancelLocked(elem)
 		wl.mu.Unlock()
 		wl.reject(dropped)
 
@@ -174,7 +178,7 @@ func (wl *waitlist[C]) waitForConn(ctx context.Context, setting *Setting, closeC
 		wl.mu.Lock()
 		dropped := wl.transitionLocked()
 		// Try to find and remove ourselves from the list.
-		removed = wl.cancelLocked(elem, request)
+		removed = wl.cancelLocked(elem)
 		wl.mu.Unlock()
 		wl.reject(dropped)
 
@@ -307,7 +311,7 @@ func (wl *waitlist[D]) tryReturnConnSlow(conn *Pooled[D]) bool {
 	return true
 }
 
-func (wl *waitlist[C]) cancelLocked(elem *list.Element[waiter[C]], request *loadshed.Request[*list.Element[waiter[C]]]) bool {
+func (wl *waitlist[C]) cancelLocked(elem *list.Element[waiter[C]]) bool {
 	if wl.activeMode == loadshed.ModeOff {
 		for current := wl.list.Front(); current != nil; current = current.Next() {
 			if current == elem {
@@ -317,14 +321,10 @@ func (wl *waitlist[C]) cancelLocked(elem *list.Element[waiter[C]], request *load
 		}
 		return false
 	}
-	if request != nil {
-		if wl.snake.Cancel(request) {
-			return true
-		}
-	}
-	return wl.snake.CancelMatching(func(candidate *list.Element[waiter[C]]) bool {
-		return candidate == elem
-	})
+	// Every insertion into Snake records the request on the waiter, so a
+	// waiter that is still queued is always found here. Cancel returns false
+	// if it was already handed a connection or shed.
+	return elem.Value.request != nil && wl.snake.Cancel(elem.Value.request)
 }
 
 func (wl *waitlist[C]) reject(waiters []*list.Element[waiter[C]]) {
@@ -372,12 +372,14 @@ func (wl *waitlist[C]) transitionLocked() []*list.Element[waiter[C]] {
 		for elem := wl.list.Front(); elem != nil; {
 			next := elem.Next()
 			wl.list.Remove(elem)
-			_, newlyDropped := wl.snake.EnqueueExisting(elem)
+			request, newlyDropped := wl.snake.EnqueueExisting(elem)
+			elem.Value.request = request
 			dropped = append(dropped, newlyDropped...)
 			elem = next
 		}
 	case wl.activeMode != loadshed.ModeOff && desiredMode == loadshed.ModeOff:
 		for _, elem := range wl.snake.Drain() {
+			elem.Value.request = nil
 			wl.list.PushBackValue(elem)
 		}
 	}
