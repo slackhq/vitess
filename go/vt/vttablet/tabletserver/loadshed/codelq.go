@@ -188,11 +188,12 @@ type (
 		// followers, so victims are taken from leaders only once droppable is
 		// empty.
 		leaders droppableIndex[T]
-		// victimPriority is the priority of the request
-		// lockedFindLowestPriorityDroppable returns, or PriorityUndroppable when
-		// there is none. It is published after every change to either index so
-		// that callers can tell without the owner's mutex whether an arrival
-		// could displace anything (Snake.MayDisplace).
+		// victimPriority describes the request lockedFindLowestPriorityDroppable
+		// returns: its priority if it has no followers, leaderVictimPriority if
+		// it is a leader, or PriorityUndroppable when there is none. It is
+		// published after every change to either index so that callers can tell
+		// without the owner's mutex whether an arrival could displace anything
+		// (Snake.MayDisplace).
 		victimPriority atomic.Int64
 
 		priorityInheritors map[string]*Request[T]
@@ -443,10 +444,16 @@ func (q *CoDelQueue[T]) lockedFindLowestPriorityDroppable() *list.Element[*Reque
 	return req.codelqElem
 }
 
+// leaderVictimPriority is published as the victim priority when the next
+// victim is a leader. Only an undroppable arrival outranks a leader.
+const leaderVictimPriority = -1
+
 func (q *CoDelQueue[T]) lockedPublishVictimPriority() {
 	priority := int64(PriorityUndroppable)
-	if elem := q.lockedFindLowestPriorityDroppable(); elem != nil {
-		priority = int64(elem.Value.priority)
+	if req := q.droppable.max(); req != nil {
+		priority = int64(req.priority)
+	} else if q.leaders.max() != nil {
+		priority = leaderVictimPriority
 	}
 	q.victimPriority.Store(priority)
 }

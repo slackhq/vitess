@@ -273,11 +273,16 @@ func (s *Snake[T]) LockedReleaseFollower(leader *Request[T]) {
 }
 
 // outranks reports whether an arrival at priority should displace a queued
-// droppable request at victimPriority from a full waitlist: an undroppable
-// arrival outranks every droppable request, and otherwise only a strictly
-// more important (numerically smaller) priority does. Ties do not displace.
-func outranks(priority, victimPriority int) bool {
-	return priority == PriorityUndroppable || victimPriority > priority
+// droppable request from a full waitlist. Requests rank in drop order: every
+// leader (a request with consolidated followers) ranks above every request
+// without followers, and within a tier a numerically smaller priority ranks
+// higher. A new arrival has no followers yet. So an undroppable arrival
+// outranks every droppable request; otherwise an arrival outranks only a
+// request without followers at a strictly less important priority. Ties do
+// not displace, and a droppable arrival never displaces a leader, whose
+// followers would all fail with it.
+func outranks(priority, victimPriority int, victimIsLeader bool) bool {
+	return priority == PriorityUndroppable || (!victimIsLeader && victimPriority > priority)
 }
 
 // MayDisplace reports, without the parent mutex, whether LockedDisplace could
@@ -286,22 +291,29 @@ func outranks(priority, victimPriority int) bool {
 // confirmed by LockedDisplace. A false result lets a full waitlist reject the
 // arrival without taking the mutex.
 func (s *Snake[T]) MayDisplace(priority int) bool {
-	victimPriority := int(s.q.victimPriority.Load())
-	return victimPriority != PriorityUndroppable && outranks(s.priorityOrDefault(priority), victimPriority)
+	switch victimPriority := int(s.q.victimPriority.Load()); victimPriority {
+	case PriorityUndroppable:
+		return false
+	case leaderVictimPriority:
+		return outranks(s.priorityOrDefault(priority), 0, true)
+	default:
+		return outranks(s.priorityOrDefault(priority), victimPriority, false)
+	}
 }
 
 // LockedDisplace makes room in a full waitlist for an arrival at priority. If
 // shedding is enabled and the arrival outranks the request CoDel would shed
-// next (lockedFindLowestPriorityDroppable), that request is removed and
-// returned so the caller can reject it as shed. Undroppable requests are never
-// displaced. Requires the caller to hold the parent mutex.
+// next (lockedFindLowestPriorityDroppable, which takes requests without
+// followers first), that request is removed and returned so the caller can
+// reject it as shed. Undroppable requests are never displaced, and leaders
+// only by undroppable arrivals. Requires the caller to hold the parent mutex.
 func (s *Snake[T]) LockedDisplace(priority int) (T, bool) {
 	var zero T
 	if !s.loadsheddingAllowed() {
 		return zero, false
 	}
 	elem := s.q.lockedFindLowestPriorityDroppable()
-	if elem == nil || !outranks(s.priorityOrDefault(priority), elem.Value.priority) {
+	if elem == nil || !outranks(s.priorityOrDefault(priority), elem.Value.priority, elem.Value.followers > 0) {
 		return zero, false
 	}
 	victim := elem.Value

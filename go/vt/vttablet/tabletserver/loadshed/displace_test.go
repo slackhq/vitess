@@ -76,6 +76,33 @@ func TestSnakeDisplaceUsesDefaultForInvalidPriority(t *testing.T) {
 	assert.Equal(t, 50, victim)
 }
 
+// Displacement takes requests without followers first, like CoDel, and a
+// droppable arrival never displaces a leader: shedding the leader would fail
+// its followers too. Only an undroppable arrival displaces a leader.
+func TestSnakeDisplacePrefersRequestsWithoutFollowers(t *testing.T) {
+	s, _ := newFakeClockSnake(enabledMode)
+	s.Enqueue(1, 100, "leader")
+	s.Enqueue(2, 50, "")
+	require.NotNil(t, s.LockedMaybeInheritPriority("leader", 100))
+
+	victim, ok := s.LockedDisplace(10)
+	require.True(t, ok)
+	assert.Equal(t, 2, victim, "the request without followers goes first, though more important")
+
+	for _, priority := range []int{1, 10, 99} {
+		assert.False(t, s.MayDisplace(priority), "priority %d", priority)
+		_, ok = s.LockedDisplace(priority)
+		assert.False(t, ok, "a droppable arrival at priority %d must not displace a leader", priority)
+	}
+	assert.Equal(t, 1, s.Len())
+
+	assert.True(t, s.MayDisplace(PriorityUndroppable))
+	victim, ok = s.LockedDisplace(PriorityUndroppable)
+	require.True(t, ok)
+	assert.Equal(t, 1, victim)
+	assert.False(t, s.MayDisplace(PriorityUndroppable))
+}
+
 // Shadow mode never sheds, so it never displaces either.
 func TestSnakeDisplaceOnlyWhenEnabled(t *testing.T) {
 	s, _ := newFakeClockSnake(func() Mode { return ModeShadow })
@@ -88,18 +115,25 @@ func TestSnakeDisplaceOnlyWhenEnabled(t *testing.T) {
 
 // The published victim priority always matches the request
 // lockedFindLowestPriorityDroppable returns, through enqueues, dequeues,
-// cancellations, CoDel drops and displacements.
+// cancellations, CoDel drops, displacements and followers joining or leaving.
 func TestSnakeVictimPriorityTracksQueue(t *testing.T) {
 	for seed := range uint64(10) {
 		rng := rand.New(rand.NewPCG(seed, 1))
 		s, clock := newFakeClockSnake(enabledMode)
 		var live []*Request[int]
+		keys := []string{"", "a", "b", "c"}
 		for step := range 3000 {
 			switch op := rng.IntN(100); {
-			case op < 40:
+			case op < 30:
 				priority := rng.IntN(101)
-				req, _ := s.Enqueue(priority, priority, "")
+				req, _ := s.Enqueue(priority, priority, keys[rng.IntN(len(keys))])
 				live = append(live, req)
+			case op < 35:
+				s.LockedMaybeInheritPriority(keys[1+rng.IntN(len(keys)-1)], rng.IntN(101))
+			case op < 40:
+				if len(live) > 0 {
+					s.LockedReleaseFollower(live[rng.IntN(len(live))])
+				}
 			case op < 55:
 				s.Dequeue()
 			case op < 65:
@@ -116,11 +150,18 @@ func TestSnakeVictimPriorityTracksQueue(t *testing.T) {
 				clock.advance(rng.Int64N(int64(50 * time.Millisecond)))
 			}
 
-			want := PriorityUndroppable
+			want, leaders := PriorityUndroppable, false
 			for elem := s.q.queue.Front(); elem != nil; elem = elem.Next() {
-				if elem.Value.isDroppable() {
-					want = max(want, elem.Value.priority)
+				switch req := elem.Value; {
+				case !req.isDroppable():
+				case req.followers > 0:
+					leaders = true
+				default:
+					want = max(want, req.priority)
 				}
+			}
+			if want == PriorityUndroppable && leaders {
+				want = leaderVictimPriority
 			}
 			require.EqualValues(t, want, s.q.victimPriority.Load(), "seed %d step %d", seed, step)
 		}

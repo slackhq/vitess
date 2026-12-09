@@ -432,6 +432,62 @@ func TestWaitlistWaiterCapDisplacesOutrankedWaiters(t *testing.T) {
 	}
 }
 
+// A droppable arrival at the cap never displaces a consolidation leader,
+// because the leader's followers would fail with it; it displaces a waiter
+// without followers or is rejected. An undroppable arrival displaces a leader
+// only when no waiter without followers is left.
+func TestWaitlistWaiterCapDisplacementSparesLeaders(t *testing.T) {
+	wl := waitlist[*TestConn]{}
+	wl.init("ConnPool", newMutableTestPoolConfig(loadshed.ModeEnabled))
+
+	const maxWaiters = 2
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	start := func(priority int, key string) chan error {
+		errs := make(chan error, 1)
+		go func() {
+			_, err := wl.waitForConn(ctx, nil, make(chan struct{}), maxWaiters, priority, key, false)
+			errs <- err
+		}()
+		return errs
+	}
+	leader := start(leastImportantPriority, "hot")
+	require.Eventually(t, func() bool {
+		return wl.numWaiting() == 1
+	}, 5*time.Second, time.Millisecond)
+	plain := start(50, "")
+	require.Eventually(t, func() bool {
+		return wl.numWaiting() == maxWaiters
+	}, 5*time.Second, time.Millisecond)
+	wl.maybeInheritPriority("hot", leastImportantPriority)
+
+	// The waiter without followers goes first, though it is more important.
+	arrival := start(10, "")
+	assert.ErrorIs(t, receiveErr(t, plain), ErrPoolLoadShed)
+	require.Eventually(t, func() bool {
+		return wl.numWaiting() == maxWaiters
+	}, 5*time.Second, time.Millisecond)
+
+	// Now the arrival and the leader remain. A tie with the arrival is rejected.
+	assert.ErrorIs(t, arriveAtCap(t, &wl, ctx, maxWaiters, 10), ErrPoolWaiterCapReached)
+
+	// The arrival at priority 10 is now the only waiter without followers.
+	undroppable := start(loadshed.PriorityUndroppable, "")
+	assert.ErrorIs(t, receiveErr(t, arrival), ErrPoolLoadShed)
+	require.Eventually(t, func() bool {
+		return wl.numWaiting() == maxWaiters
+	}, 5*time.Second, time.Millisecond)
+	assert.ErrorIs(t, arriveAtCap(t, &wl, ctx, maxWaiters, 1), ErrPoolWaiterCapReached, "a droppable arrival must not displace the leader")
+
+	second := start(loadshed.PriorityUndroppable, "")
+	assert.ErrorIs(t, receiveErr(t, leader), ErrPoolLoadShed, "an undroppable arrival displaces the leader last")
+
+	cancel()
+	for _, errs := range []chan error{undroppable, second} {
+		assert.ErrorIs(t, receiveErr(t, errs), context.Canceled)
+	}
+}
+
 // Only enabled mode displaces; off and shadow reject even an undroppable
 // arrival, and dry-run admits it without displacing anyone.
 func TestWaitlistWaiterCapDisplacementOnlyWhenEnforcedAndEnabled(t *testing.T) {
