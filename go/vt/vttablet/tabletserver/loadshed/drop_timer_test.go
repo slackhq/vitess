@@ -229,3 +229,114 @@ func TestSnakeDropTimerInvariantRandomized(t *testing.T) {
 		}
 	}
 }
+
+// countingCoDelConfig wraps the default timing and counts interval lookups,
+// one per control-law step.
+func countingCoDelConfig(steps *int) CoDelConfig {
+	cfg := defaultTimingCoDelConfig()
+	interval, initialInterval := cfg.IntervalNs, cfg.InitialIntervalNs
+	cfg.IntervalNs = func() int64 { *steps++; return interval() }
+	cfg.InitialIntervalNs = func() int64 { *steps++; return initialInterval() }
+	return cfg
+}
+
+// After an episode ends with the droppable queue empty, a long idle period
+// must not make the next droppable enqueue replay every elapsed interval.
+func TestSnakeEnqueueAfterLongIdleIsConstantWork(t *testing.T) {
+	ms := int64(time.Millisecond)
+	const idle = 24 * time.Hour
+
+	t.Run("after micro-bursts", func(t *testing.T) {
+		var steps int
+		clock := newTestClock()
+		s := NewSnake[int](SnakeConfig{CoDel: countingCoDelConfig(&steps), Mode: enabledMode})
+		s.clockFunc = clock.nowFunc
+		s.q.nowNs = clock.nowFunc
+
+		s.Enqueue(0)
+		gen := s.dropTimerGen
+		clock.now = 40 * ms
+		s.Dequeue()
+		clock.now = 60 * ms
+		s.Enqueue(1)
+		clock.now = 70 * ms
+		s.Dequeue()
+		clock.now = 100 * ms
+		s.LockedDropTimerFired(gen)
+		assert.Zero(t, s.q.dropNextNs, "an idle episode must not leave dropNextNs behind")
+		assert.Equal(t, 1, s.q.count)
+		assert.False(t, s.q.dropping)
+
+		clock.advance(idle.Nanoseconds())
+		steps = 0
+		s.Enqueue(2)
+		assert.LessOrEqual(t, steps, 4, "first enqueue after %v idle", idle)
+		assert.Equal(t, clock.now+100*ms, s.q.dropNextNs)
+	})
+
+	t.Run("stale deadline at count 1", func(t *testing.T) {
+		var steps int
+		clock := newTestClock()
+		q, _ := newTestQueue(countingCoDelConfig(&steps), clock)
+		q.dropNextNs = 160 * ms
+		clock.advance(idle.Nanoseconds())
+		steps = 0
+		testEnqueue(q, true)
+		assert.LessOrEqual(t, steps, 4, "first enqueue after %v idle", idle)
+		assert.Equal(t, 1, q.count)
+		assert.Equal(t, clock.now+100*ms, q.dropNextNs)
+	})
+
+	t.Run("easing never ran", func(t *testing.T) {
+		// count > 1 with no timer fires at all (for example a starved timer
+		// goroutine). Catching up is bounded by count, not by the idle time.
+		var steps int
+		clock := newTestClock()
+		q, _ := newTestQueue(countingCoDelConfig(&steps), clock)
+		const count = 50
+		q.count = count
+		q.dropNextNs = 160 * ms
+		clock.advance(idle.Nanoseconds())
+		steps = 0
+		testEnqueue(q, true)
+		assert.LessOrEqual(t, steps, count+4, "first enqueue after %v idle", idle)
+		assert.Equal(t, 1, q.count, "a long idle period fully relaxes the controller")
+		assert.Equal(t, clock.now+100*ms, q.dropNextNs)
+	})
+}
+
+// The episode ends as soon as the last droppable request leaves a relaxed
+// queue, whichever way it leaves.
+func TestSnakeRelaxedEpisodeEndsWhenDroppableQueueEmpties(t *testing.T) {
+	for _, leave := range []struct {
+		name string
+		fn   func(*Snake[int], *Request[int])
+	}{
+		{name: "dequeue", fn: func(s *Snake[int], _ *Request[int]) { s.Dequeue() }},
+		{name: "cancel", fn: func(s *Snake[int], req *Request[int]) { s.Cancel(req) }},
+	} {
+		t.Run(leave.name, func(t *testing.T) {
+			s, clock := newFakeClockSnake(enabledMode)
+			req, _ := s.Enqueue(0)
+			// An undroppable waiter stays queued; only the droppable queue empties.
+			s.EnqueueExisting(-1)
+			require.NotZero(t, s.q.dropNextNs)
+			clock.advance(int64(time.Millisecond))
+			leave.fn(s, req)
+			assert.Equal(t, 1, s.Len())
+			assert.Zero(t, s.q.droppableLen)
+			assert.Zero(t, s.q.dropNextNs)
+			assert.Equal(t, 1, s.q.count)
+			assert.False(t, s.q.dropping)
+		})
+	}
+
+	// While easing (count > 1) the episode stays active so the timer can
+	// keep relaxing count.
+	s, _ := newFakeClockSnake(enabledMode)
+	req, _ := s.Enqueue(0)
+	s.q.count = 5
+	s.Cancel(req)
+	assert.NotZero(t, s.q.dropNextNs)
+	assert.True(t, s.dropTimerArmed)
+}

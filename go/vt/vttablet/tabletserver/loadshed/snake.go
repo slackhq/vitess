@@ -204,7 +204,7 @@ func (s *Snake[T]) Cancel(req *Request[T]) bool {
 	if req.codelqElem == nil {
 		return false
 	}
-	s.q.lockedRemove(req)
+	s.q.lockedCancel(req)
 	s.length.Add(-1)
 	var zero T
 	req.value = zero

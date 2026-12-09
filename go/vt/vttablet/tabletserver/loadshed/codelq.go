@@ -87,7 +87,9 @@ import (
     only by the control-law ramp (count++ per drop). The timer re-arms while
     droppableLen>0 || count>1. A fire that arrives before dropNextNs (because
     dropNextNs moved later after the timer was armed) re-arms without acting,
-    so an active episode always has a timer armed.
+    so an active episode always has a timer armed. When the droppable queue
+    empties at count==1 the episode ends at once (dropNextNs=0); any pending
+    timer then fires as a no-op.
 
     Health condition (checked each easing timer fire):
       healthy := dropping=false
@@ -213,11 +215,36 @@ func (q *CoDelQueue[T]) lockedEnqueueIf(req *Request[T], enabled bool) {
 		if q.dropNextNs == 0 || q.droppableLen == 1 {
 			// make sure we're all caught up
 			if q.dropNextNs > 0 {
-				q.lockedAdvance(now, func() bool { return false })
+				q.lockedCatchUpEasing(now)
 			}
 			q.dropNextNs = q.lockedControlLaw(now)
 			q.lockedArmDropTimer()
 		}
+	}
+}
+
+// lockedCatchUpEasing applies the easing steps that came due while the
+// droppable queue was empty. Only count > 1 has anything to ease, and each
+// step lowers count by at least one, so this runs at most count-1 times no
+// matter how long the queue sat idle.
+func (q *CoDelQueue[T]) lockedCatchUpEasing(now int64) {
+	for q.count > 1 && now >= q.dropNextNs {
+		q.count = q.lockedEaseCount()
+		q.dropNextNs = q.lockedControlLaw(q.dropNextNs)
+	}
+}
+
+// lockedEndRelaxedEpisode ends the episode once the droppable queue is empty
+// and count has relaxed to 1: nothing is left to drop or ease, and the next
+// droppable enqueue starts a fresh interval anyway. Clearing dropNextNs here
+// means no stale deadline survives an idle period. A pending drop timer is
+// left to expire; it finds no episode and does nothing, which is cheaper than
+// stopping and re-creating a timer on every short burst. Not called from the
+// drop loop, which updates dropNextNs itself.
+func (q *CoDelQueue[T]) lockedEndRelaxedEpisode() {
+	if q.droppableLen == 0 && q.count == 1 {
+		q.dropping = false
+		q.dropNextNs = 0
 	}
 }
 
@@ -282,6 +309,13 @@ func (q *CoDelQueue[T]) lockedDequeue(r *Request[T]) {
 		q.dropping = false
 	}
 	q.lockedRemove(r)
+	q.lockedEndRelaxedEpisode()
+}
+
+// lockedCancel removes a request that left the queue without being served.
+func (q *CoDelQueue[T]) lockedCancel(r *Request[T]) {
+	q.lockedRemove(r)
+	q.lockedEndRelaxedEpisode()
 }
 
 // lockedFindDroppable returns the oldest droppable element in the queue.
