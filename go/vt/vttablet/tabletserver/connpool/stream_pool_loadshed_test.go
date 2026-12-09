@@ -220,3 +220,76 @@ func TestStreamPoolLoadshedLongHeldStreams(t *testing.T) {
 		assert.Zero(t, waiters.undroppableShed.Load())
 	})
 }
+
+// With Snake enabled, the stream pool's waiter cap is a hard ceiling that
+// also bounds undroppable streams. An undroppable arrival at the cap
+// displaces a queued droppable stream; once only undroppable streams are
+// queued, further arrivals are rejected.
+func TestStreamPoolWaiterCapBoundsUndroppableStreams(t *testing.T) {
+	pool, defaultPriority := newStreamTestPool(t, nil)
+	require.NotEqual(t, loadshed.PriorityUndroppable, defaultPriority)
+	const maxWaiters = 3
+	pool.SetMaxWaiters(maxWaiters)
+	held := holdAllStreamConns(t, pool)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		cancel()
+		for _, conn := range held {
+			conn.Recycle()
+		}
+		wg.Wait()
+	})
+	waitFor := func(priority int) chan error {
+		errs := make(chan error, 1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			conn, err := getStreamConn(ctx, pool, priority)
+			if conn != nil {
+				conn.Recycle()
+			}
+			errs <- err
+		}()
+		return errs
+	}
+	receive := func(errs chan error) error {
+		select {
+		case err := <-errs:
+			return err
+		case <-time.After(10 * time.Second):
+			require.Fail(t, "timed out waiting for a stream to return")
+			return nil
+		}
+	}
+	queued := func(n int64) {
+		require.Eventually(t, func() bool {
+			return pool.WaitersQueued() == n
+		}, 10*time.Second, time.Millisecond)
+	}
+
+	undroppable := []chan error{waitFor(loadshed.PriorityUndroppable), waitFor(loadshed.PriorityUndroppable)}
+	queued(2)
+	droppable := waitFor(defaultPriority)
+	queued(maxWaiters)
+
+	// A droppable arrival ties the queued droppable stream: rejected.
+	assert.ErrorIs(t, receive(waitFor(defaultPriority)), smartconnpool.ErrPoolWaiterCapReached)
+
+	// An undroppable arrival displaces the droppable stream.
+	undroppable = append(undroppable, waitFor(loadshed.PriorityUndroppable))
+	assert.ErrorIs(t, receive(droppable), smartconnpool.ErrPoolLoadShed)
+	queued(maxWaiters)
+
+	// Only undroppable streams are queued now; the cap still holds.
+	assert.ErrorIs(t, receive(waitFor(loadshed.PriorityUndroppable)), smartconnpool.ErrPoolWaiterCapReached)
+	assert.EqualValues(t, 3, pool.Metrics.WaiterCapRejected())
+
+	cancel()
+	for _, errs := range undroppable {
+		err := receive(errs)
+		assert.Error(t, err)
+		assert.NotErrorIs(t, err, smartconnpool.ErrPoolLoadShed, "undroppable streams are never shed")
+	}
+}
