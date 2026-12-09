@@ -423,8 +423,8 @@ func TestWaitlistWaiterCapDisplacesOutrankedWaiters(t *testing.T) {
 	arrivals++
 	assert.ErrorIs(t, arriveAtCap(t, &wl, ctx, maxWaiters, loadshed.PriorityUndroppable), ErrPoolWaiterCapReached)
 	assert.Equal(t, maxWaiters, wl.numWaiting())
-	assert.EqualValues(t, 4, wl.snake.ShedCount())
-	assert.Equal(t, arrivals, capped.Load(), "every arrival at the cap is counted")
+	assert.Zero(t, wl.snake.ShedCount(), "displacements are not CoDel sheds")
+	assert.Equal(t, arrivals, capped.Load(), "each arrival at the cap counts once, rejected or displacing")
 
 	cancel()
 	for _, errs := range undroppable {
