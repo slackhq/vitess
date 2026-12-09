@@ -105,6 +105,8 @@ func (wl *waitlist[C]) maybeInheritPriority(priorityInheritanceKey string, prior
 // arrival that outranks the waiter Snake would shed next (it is undroppable,
 // or strictly more important) displaces that waiter instead, which fails with
 // ErrPoolLoadShed. Ties are rejected. Undroppable waiters are never displaced.
+// onWaiterCapReached runs once for every arrival at the cap, whether it is
+// rejected or displaces a waiter, and also in dry-run mode.
 // The returned connection may _not_ have the requested Setting. This function can
 // also return a `nil` connection even if our context has expired, if the pool has
 // forced an expiration of all waiters in the waitlist.
