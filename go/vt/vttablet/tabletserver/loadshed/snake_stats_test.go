@@ -110,7 +110,7 @@ func TestPublishStatsShedCountTracksDropsNotCancellation(t *testing.T) {
 		snake.Enqueue("", 1)
 	}
 	clock.advance(20)
-	dropped := snake.LockedDropTimerFired()
+	dropped := snake.LockedDropTimerFired(snake.dropTimerGen)
 
 	require.NotEmpty(t, dropped)
 	assert.Equal(t, int64(len(dropped)), shedCount())
@@ -151,7 +151,7 @@ func TestPublishStatsRecordsDropTimerLag(t *testing.T) {
 
 	snake.lockedScheduleDropTimer(int64(10 * time.Millisecond))
 	clock.advance(int64(14 * time.Millisecond))
-	snake.LockedDropTimerFired()
+	snake.LockedDropTimerFired(snake.dropTimerGen)
 
 	lag := exporter.histograms["SnakeTestDropTimerLagNs"]
 	assert.Equal(t, int64(1), lag.Count())

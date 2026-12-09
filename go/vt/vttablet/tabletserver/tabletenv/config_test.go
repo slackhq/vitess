@@ -351,6 +351,7 @@ func TestLoadshedConfigDefaultsOff(t *testing.T) {
 	assert.Equal(t, LoadshedModeOff, cfg.LoadshedTx.ModeValue())
 	assert.NotZero(t, cfg.LoadshedOltpRead.TargetValue())
 	assert.NotZero(t, cfg.LoadshedTx.TargetValue())
+	assert.Equal(t, sqlparser.MaxPriorityValue, cfg.LoadshedTxDefaultPriority)
 	assert.Equal(t, sqlparser.MaxPriorityValue, cfg.LoadshedOltpReadDefaultPriority)
 }
 
@@ -437,6 +438,8 @@ func TestLoadshedConfigValidation(t *testing.T) {
 		{name: "infinite interval ratio", target: time.Millisecond, intervalRatio: math.Inf(1)},
 		{name: "target interval below one nanosecond", target: time.Nanosecond, intervalRatio: 0.5},
 		{name: "initial interval below one nanosecond", target: 2 * time.Nanosecond, initialTarget: time.Nanosecond, intervalRatio: 0.5},
+		{name: "target interval below minimum", target: time.Millisecond - time.Nanosecond, intervalRatio: 1},
+		{name: "initial interval below minimum", target: 5 * time.Millisecond, initialTarget: 49 * time.Microsecond, intervalRatio: 20},
 		{name: "target interval overflow", target: time.Duration(math.MaxInt64), intervalRatio: 2},
 		{name: "initial interval overflow", target: time.Nanosecond, initialTarget: time.Duration(math.MaxInt64), intervalRatio: 2},
 	}
@@ -447,7 +450,8 @@ func TestLoadshedConfigValidation(t *testing.T) {
 		})
 	}
 
-	assert.NoError(t, validateLoadshedConfig(time.Nanosecond, 0, 1))
+	assert.NoError(t, validateLoadshedConfig(minLoadshedInterval, 0, 1))
+	assert.NoError(t, validateLoadshedConfig(50*time.Microsecond, 0, 20))
 	assert.NoError(t, validateLoadshedConfig(5*time.Millisecond, 10*time.Millisecond, 20))
 }
 
@@ -501,7 +505,7 @@ func TestLoadshedConfigConcurrentSnapshot(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := range 100 {
-			cfg.LoadshedOltpRead.SetInitialTarget(time.Duration(i))
+			assert.NoError(t, cfg.LoadshedOltpRead.SetInitialTarget(time.Duration(i)*time.Millisecond))
 		}
 	}()
 	go func() {
@@ -517,19 +521,26 @@ func TestLoadshedConfigConcurrentSnapshot(t *testing.T) {
 }
 
 func TestLoadshedConfigConcurrentIntervals(t *testing.T) {
+	// Every setter call below leaves a valid config whose intervals are either
+	// small (2^20ns, about 1ms) or large (2^62ns). A torn read of target and
+	// interval ratio would produce some other value.
+	const (
+		small = int64(1) << 20
+		large = int64(1) << 62
+	)
 	for _, test := range []struct {
 		name          string
 		initialTarget time.Duration
 	}{
 		{name: "fallback initial target"},
-		{name: "explicit initial target", initialTarget: 1 << 62},
+		{name: "explicit initial target", initialTarget: time.Duration(large)},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			cfg := NewDefaultConfig()
 			config := &cfg.LoadshedOltpRead
-			config.SetIntervalRatio(1)
-			config.SetTarget(1 << 62)
-			config.SetInitialTarget(test.initialTarget)
+			require.NoError(t, config.SetIntervalRatio(1))
+			require.NoError(t, config.SetTarget(time.Duration(large)))
+			require.NoError(t, config.SetInitialTarget(test.initialTarget))
 			codel := cfg.LoadshedConfig("ConnPool").CoDelConfig()
 
 			var wg sync.WaitGroup
@@ -538,20 +549,20 @@ func TestLoadshedConfigConcurrentIntervals(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				for range 10000 {
-					config.SetTarget(time.Nanosecond)
+					assert.NoError(t, config.SetTarget(time.Duration(small)))
 					if test.initialTarget != 0 {
-						config.SetInitialTarget(time.Nanosecond)
+						assert.NoError(t, config.SetInitialTarget(time.Duration(small)))
 					}
-					config.SetIntervalRatio(1 << 62)
-					config.SetIntervalRatio(1)
-					config.SetInitialTarget(test.initialTarget)
-					config.SetTarget(1 << 62)
+					assert.NoError(t, config.SetIntervalRatio(float64(large/small)))
+					assert.NoError(t, config.SetIntervalRatio(1))
+					assert.NoError(t, config.SetInitialTarget(test.initialTarget))
+					assert.NoError(t, config.SetTarget(time.Duration(large)))
 				}
 			}()
 
 			for range 10000 {
-				require.Contains(t, []int64{1, 1 << 62}, codel.IntervalNs())
-				require.Contains(t, []int64{1, 1 << 62}, codel.InitialIntervalNs())
+				require.Contains(t, []int64{small, large}, codel.IntervalNs())
+				require.Contains(t, []int64{small, large}, codel.InitialIntervalNs())
 			}
 		})
 	}
@@ -571,6 +582,8 @@ func TestLoadshedFlagsAreIndependentPerPool(t *testing.T) {
 	require.NoError(t, fs.Set("loadshed-oltp-read-initial-target", "17ms"))
 	require.NoError(t, fs.Set("loadshed-tx-target", "11ms"))
 	require.NoError(t, fs.Set("loadshed-tx-initial-target", "23ms"))
+	require.NoError(t, fs.Set("loadshed-tx-default-priority", "29"))
+	require.NoError(t, fs.Set("tx-throttler-default-priority", "0"))
 
 	assert.Equal(t, LoadshedModeEnabledReplicas, currentConfig.LoadshedOltpRead.Mode)
 	assert.Equal(t, 17, currentConfig.LoadshedOltpReadDefaultPriority)
@@ -579,6 +592,9 @@ func TestLoadshedFlagsAreIndependentPerPool(t *testing.T) {
 	assert.Equal(t, LoadshedModeOff, currentConfig.LoadshedTx.Mode)
 	assert.Equal(t, 11*time.Millisecond, currentConfig.LoadshedTx.Target)
 	assert.Equal(t, 23*time.Millisecond, currentConfig.LoadshedTx.InitialTarget)
+	assert.Equal(t, 29, currentConfig.LoadshedTxDefaultPriority)
+	assert.Equal(t, 0, currentConfig.TxThrottlerDefaultPriority)
+	assert.NoError(t, currentConfig.Verify())
 }
 
 func TestLoadshedConfigWiring(t *testing.T) {
@@ -654,12 +670,32 @@ func TestVerifyLoadshedPriorities(t *testing.T) {
 				cfg.TxThrottlerDefaultPriority = sqlparser.MaxPriorityValue + 1
 			},
 		},
+		{
+			name: "negative loadshed transaction priority",
+			mutate: func(cfg *TabletConfig) {
+				cfg.LoadshedTxDefaultPriority = -1
+			},
+		},
+		{
+			name: "loadshed transaction priority above maximum",
+			mutate: func(cfg *TabletConfig) {
+				cfg.LoadshedTxDefaultPriority = sqlparser.MaxPriorityValue + 1
+			},
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			cfg := NewDefaultConfig()
 			test.mutate(cfg)
 			require.Error(t, cfg.Verify())
 		})
+	}
+}
+
+func TestVerifyAcceptsLoadshedTxDefaultPriorityBounds(t *testing.T) {
+	for _, priority := range []int{loadshed.PriorityUndroppable, sqlparser.MaxPriorityValue} {
+		cfg := NewDefaultConfig()
+		cfg.LoadshedTxDefaultPriority = priority
+		assert.NoError(t, cfg.Verify(), "priority %d", priority)
 	}
 }
 

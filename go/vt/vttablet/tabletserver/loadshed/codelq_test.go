@@ -56,19 +56,24 @@ func (c *testClock) nowFunc() int64 {
 }
 
 type testDropTimerRecorder struct {
+	clock     *testClock
 	armed     bool
 	scheduled bool
 	delayNs   int64
+	dueNs     int64
 }
 
-// Match production timer scheduling: re-arming an armed timer is a no-op.
+// Match production timer scheduling (Snake.lockedScheduleDropTimer): an armed
+// timer is kept unless the new deadline is earlier.
 func (r *testDropTimerRecorder) schedule(delayNs int64) {
-	if r.armed {
+	dueNs := r.clock.now + delayNs
+	if r.armed && r.dueNs <= dueNs {
 		return
 	}
 	r.armed = true
 	r.scheduled = true
 	r.delayNs = delayNs
+	r.dueNs = dueNs
 }
 
 func (r *testDropTimerRecorder) stop() {
@@ -83,7 +88,7 @@ func (r *testDropTimerRecorder) reset() {
 }
 
 func newTestQueue(cfg CoDelConfig, clock *testClock) (*testCoDelQueue, *testDropTimerRecorder) {
-	rec := &testDropTimerRecorder{}
+	rec := &testDropTimerRecorder{clock: clock}
 	q := newCoDelQueue[struct{}](cfg, clock.nowFunc, rec.schedule, rec.stop)
 	return q, rec
 }
