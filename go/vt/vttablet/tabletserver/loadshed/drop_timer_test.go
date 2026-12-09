@@ -18,6 +18,8 @@ package loadshed
 
 import (
 	"math/rand/v2"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -339,4 +341,138 @@ func TestSnakeRelaxedEpisodeEndsWhenDroppableQueueEmpties(t *testing.T) {
 	s.Cancel(req)
 	assert.NotZero(t, s.q.dropNextNs)
 	assert.True(t, s.dropTimerArmed)
+}
+
+type stallShedResult struct {
+	timeToFloor     time.Duration
+	fires           int
+	maxDropsPerCall int
+	// maxCallTime is the longest wall time of one fire, i.e. the owner's
+	// mutex hold time in production.
+	maxCallTime time.Duration
+}
+
+// shedStalledBacklog queues backlog droppable requests at once and then lets
+// only the drop timer run, firing it exactly when due, until the backlog is
+// down to the floor.
+func shedStalledBacklog(t *testing.T, backlog, maxDrops int) stallShedResult {
+	t.Helper()
+	s, clock := newFakeClockSnake(enabledMode)
+	s.maxDropsPerAdvance = maxDrops
+	for i := range backlog {
+		_, dropped := s.Enqueue(i)
+		require.Empty(t, dropped)
+	}
+	var res stallShedResult
+	for s.q.droppableLen > keepDroppableFloor {
+		require.Less(t, res.fires, 10_000, "timer stopped shedding with %d droppable", s.q.droppableLen)
+		start := time.Now()
+		dropped := fireDueDropTimer(t, s, clock)
+		res.maxCallTime = max(res.maxCallTime, time.Since(start))
+		res.fires++
+		res.maxDropsPerCall = max(res.maxDropsPerCall, len(dropped))
+		if maxDrops >= 0 {
+			require.LessOrEqual(t, len(dropped), maxDrops)
+		}
+		if len(dropped) == maxDrops && s.q.droppableLen > keepDroppableFloor && clock.now >= s.q.dropNextNs {
+			// Drops are still due: a short continuation must be armed, not one
+			// that waits for the minimum drop delay.
+			require.True(t, s.dropTimerArmed, "timer not re-armed with drops still due")
+			require.Equal(t, clock.now+dropContinuationDelayNs, s.dropTimerExpectedNs)
+		}
+		assertDropTimerInvariant(t, s)
+	}
+	res.timeToFloor = time.Duration(clock.now)
+	return res
+}
+
+// In a stall, a large backlog becomes due for tens of thousands of drops at
+// once. Each call must shed at most maxDropsPerAdvance, and the backlog must
+// still reach the floor about as fast as without the cap.
+func TestSnakeDropsPerCallAreCapped(t *testing.T) {
+	const backlog = 50_000
+	uncapped := shedStalledBacklog(t, backlog, -1)
+	capped := shedStalledBacklog(t, backlog, maxDropsPerAdvance)
+	t.Logf("uncapped: %+v", uncapped)
+	t.Logf("capped:   %+v", capped)
+
+	require.Greater(t, uncapped.maxDropsPerCall, 10*maxDropsPerAdvance, "scenario must exceed the cap without it")
+	assert.LessOrEqual(t, capped.maxDropsPerCall, maxDropsPerAdvance)
+	assert.LessOrEqual(t, capped.timeToFloor, 2*uncapped.timeToFloor)
+}
+
+// The synchronous enqueue and dequeue paths are capped too.
+func TestSnakeSynchronousDropsAreCapped(t *testing.T) {
+	s, clock := newFakeClockSnake(enabledMode)
+	for i := range 50_000 {
+		s.Enqueue(i)
+	}
+	// Let the control law ramp with the timer, then skip far ahead so a huge
+	// number of drops is due at the next call.
+	for range 8 {
+		fireDueDropTimer(t, s, clock)
+	}
+	clock.advance(int64(5 * time.Second))
+
+	_, dropped := s.Enqueue(-1)
+	assert.Len(t, dropped, maxDropsPerAdvance)
+	assert.True(t, s.dropTimerArmed)
+	assert.LessOrEqual(t, s.dropTimerExpectedNs, clock.now+dropContinuationDelayNs, "a continuation must be due shortly")
+	_, _, dropped = s.Dequeue()
+	assert.Len(t, dropped, maxDropsPerAdvance)
+}
+
+// realTimerStall sheds a stalled backlog with real drop timers at default
+// timing and reports how long the backlog took to reach the floor.
+func realTimerStall(t *testing.T, backlog, maxDrops int) (time.Duration, int64) {
+	t.Helper()
+	var (
+		mu         sync.Mutex
+		maxPerFire atomic.Int64
+		s          *Snake[int]
+	)
+	s = NewSnake[int](SnakeConfig{
+		CoDel: defaultTimingCoDelConfig(),
+		Mode:  enabledMode,
+		DropTimerFired: func(generation uint64) {
+			mu.Lock()
+			dropped := s.LockedDropTimerFired(generation)
+			mu.Unlock()
+			if n := int64(len(dropped)); n > maxPerFire.Load() {
+				maxPerFire.Store(n)
+			}
+		},
+	})
+	mu.Lock()
+	s.maxDropsPerAdvance = maxDrops
+	for i := range backlog {
+		s.Enqueue(i)
+	}
+	mu.Unlock()
+	start := time.Now()
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return s.q.droppableLen <= keepDroppableFloor
+	}, 30*time.Second, time.Millisecond)
+	elapsed := time.Since(start)
+
+	// Stop the timer chain before returning.
+	mu.Lock()
+	s.q.lockedDisable()
+	mu.Unlock()
+	return elapsed, maxPerFire.Load()
+}
+
+// With real timers, the continuation fires keep a capped shed about as fast as
+// an uncapped one.
+func TestSnakeCappedSheddingKeepsPaceWithRealTimers(t *testing.T) {
+	const backlog = 50_000
+	uncapped, uncappedMax := realTimerStall(t, backlog, -1)
+	capped, cappedMax := realTimerStall(t, backlog, maxDropsPerAdvance)
+	t.Logf("uncapped: %v (max %d drops per fire); capped: %v (max %d drops per fire)", uncapped, uncappedMax, capped, cappedMax)
+
+	assert.Greater(t, uncappedMax, int64(maxDropsPerAdvance))
+	assert.LessOrEqual(t, cappedMax, int64(maxDropsPerAdvance))
+	assert.LessOrEqual(t, capped, 2*uncapped)
 }

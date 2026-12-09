@@ -52,6 +52,9 @@ type (
 		cfg                 SnakeConfig
 		clockFunc           func() int64
 		length              atomic.Int64
+		// maxDropsPerAdvance caps the drops of one control-law call; see the
+		// constant of the same name. Tests set it to -1 for an uncapped baseline.
+		maxDropsPerAdvance int
 
 		shedCount atomic.Int64
 
@@ -99,6 +102,7 @@ func NewSnake[T any](cfg SnakeConfig) *Snake[T] {
 		initialTargetShadowRequired: stats.NewHistogram("", "", initialTargetShadowMetricCutoffsMs),
 	}
 	s.q = newCoDelQueue[T](cfg.CoDel, defaultClock, s.lockedScheduleDropTimer, s.lockedStopDropTimer)
+	s.maxDropsPerAdvance = maxDropsPerAdvance
 	return s
 }
 
@@ -234,7 +238,7 @@ func (s *Snake[T]) lockedEnqueueAdvance() []*Request[T] {
 
 	s.q.lockedEnable()
 	var dropped []*Request[T]
-	s.q.lockedRunTimer(func() bool {
+	s.q.lockedRunTimerLimited(func() bool {
 		if s.q.droppableLen <= keepDroppableFloor {
 			return false
 		}
@@ -246,7 +250,7 @@ func (s *Snake[T]) lockedEnqueueAdvance() []*Request[T] {
 		s.q.lockedRemove(req)
 		dropped = append(dropped, req)
 		return true
-	})
+	}, s.maxDropsPerAdvance)
 	s.interval.Add(s.q.lockedCurrentInterval())
 	s.dropCount.Add(int64(s.q.count))
 	return dropped
