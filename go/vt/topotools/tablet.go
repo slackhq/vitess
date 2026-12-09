@@ -282,7 +282,7 @@ func TabletIdent(tablet *topodatapb.Tablet) string {
 		tagStr += tagStrSb277.String()
 	}
 
-	return fmt.Sprintf("%s-%d (%s%s)", tablet.Alias.Cell, tablet.Alias.Uid, tablet.Hostname, tagStr)
+	return fmt.Sprintf("%s (%s%s)", topoproto.TabletAliasString(tablet.Alias), tablet.Hostname, tagStr)
 }
 
 // TabletEquality returns true iff two Tablets are identical for testing purposes
