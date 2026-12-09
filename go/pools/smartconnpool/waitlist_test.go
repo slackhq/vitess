@@ -361,6 +361,50 @@ func TestWaitlistActiveModeMetric(t *testing.T) {
 	assert.Len(t, exporter.gauge.Counts(), 24)
 }
 
+type histogramRecordingExporter struct {
+	fakeWaitlistStatsExporter
+	histograms map[string]*stats.Histogram
+}
+
+func (e *histogramRecordingExporter) NewHistogram(name, help string, cutoffs []int64) *stats.Histogram {
+	h := stats.NewHistogram("", help, cutoffs)
+	e.histograms[name] = h
+	return h
+}
+
+func TestWaitlistStreamPoolSojournBucketsReachMinutes(t *testing.T) {
+	exporterName := t.Name()
+	t.Cleanup(func() {
+		snakeModeGauges.Lock()
+		delete(snakeModeGauges.byExporter, exporterName)
+		snakeModeGauges.Unlock()
+	})
+	exporter := &histogramRecordingExporter{
+		fakeWaitlistStatsExporter: fakeWaitlistStatsExporter{exporterName: exporterName},
+		histograms:                make(map[string]*stats.Histogram),
+	}
+	for _, poolName := range []string{"ConnPool", "StreamConnPool", "TransactionPool", "FoundRowsPool"} {
+		wl := waitlist[*TestConn]{}
+		wl.init(poolName, newMutableTestPoolConfig(loadshed.ModeOff))
+		wl.registerStats(exporter, poolName)
+	}
+
+	topCutoff := func(name string) time.Duration {
+		h := exporter.histograms[name]
+		require.NotNil(t, h, name)
+		cutoffs := h.Cutoffs()
+		return time.Duration(cutoffs[len(cutoffs)-1])
+	}
+	for _, name := range []string{"SnakeOlapReadSojournNs", "SnakeOlapReadIntervalObservedNs"} {
+		assert.Equal(t, time.Minute, topCutoff(name), name)
+	}
+	for _, prefix := range []string{"SnakeOltpRead", "SnakeDml", "SnakeDmlFoundRows"} {
+		assert.Equal(t, 500*time.Millisecond, topCutoff(prefix+"SojournNs"), prefix)
+		assert.Equal(t, 500*time.Millisecond, topCutoff(prefix+"IntervalObservedNs"), prefix)
+	}
+	assert.Equal(t, 500*time.Millisecond, topCutoff("SnakeOlapReadDropTimerLagNs"))
+}
+
 func TestWaitlistLegacyPreservesSettingAffinityAndAging(t *testing.T) {
 	wl := waitlist[*TestConn]{}
 	wl.init("", nil)

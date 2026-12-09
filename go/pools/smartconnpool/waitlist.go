@@ -419,6 +419,7 @@ func (wl *waitlist[C]) init(poolName string, config PoolConfig) {
 
 func (wl *waitlist[C]) registerStats(exporter waitlistStatsExporter, poolName string) {
 	var statsName, poolLabel string
+	publishStats := loadshed.PublishStats[*list.Element[waiter[C]]]
 	switch poolName {
 	case "ConnPool":
 		statsName = "SnakeOltpRead"
@@ -426,6 +427,8 @@ func (wl *waitlist[C]) registerStats(exporter waitlistStatsExporter, poolName st
 	case "StreamConnPool":
 		statsName = "SnakeOlapRead"
 		poolLabel = "olap_read"
+		// Streams hold their connections for seconds, so waits do too.
+		publishStats = loadshed.PublishLongWaitStats[*list.Element[waiter[C]]]
 	case "TransactionPool":
 		statsName = "SnakeDml"
 		poolLabel = "dml"
@@ -436,7 +439,7 @@ func (wl *waitlist[C]) registerStats(exporter waitlistStatsExporter, poolName st
 		return
 	}
 
-	loadshed.PublishStats(exporter, statsName, wl.snake)
+	publishStats(exporter, statsName, wl.snake)
 
 	snakeModeGauges.Lock()
 	exporterName := exporter.Name()

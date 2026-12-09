@@ -1461,7 +1461,7 @@ var defaultConfig = TabletConfig{
 
 	LoadshedOltpRead:                defaultLoadshedConfig(5 * time.Millisecond),
 	LoadshedOltpReadDefaultPriority: sqlparser.MaxPriorityValue,
-	LoadshedOlapRead:                defaultLoadshedConfig(5 * time.Millisecond),
+	LoadshedOlapRead:                defaultOlapReadLoadshedConfig(),
 	LoadshedOlapReadDefaultPriority: sqlparser.MaxPriorityValue,
 	LoadshedTx:                      defaultLoadshedConfig(20 * time.Millisecond),
 }
@@ -1474,6 +1474,32 @@ func defaultLoadshedConfig(target time.Duration) LoadshedConfig {
 		InitialTarget: 0,
 		IntervalRatio: 20,
 	}
+}
+
+// defaultOlapReadLoadshedConfig returns the stream pool's load-shedding
+// defaults. A stream holds its connection for the whole stream, often for
+// seconds. Once the pool is full, nearly every waiter waits longer than the
+// 5ms OLTP target, and with that target the shedder drops almost every
+// droppable arrival about 100ms into saturation.
+//
+// The interval is target * ratio. An episode arms when a droppable request
+// starts waiting. The first drop comes one interval later, and only if no
+// request dequeued during that interval waited less than target. While no wait
+// drops below target, drop k comes interval * (1 + 1/2 + ... + 1/k) after the
+// episode arms.
+//
+// With a 1s target and a ratio of 1, the first drop needs a full second in
+// which no waiter got a connection after waiting less than 1s. If any waiter
+// gets a connection during the first second, that second counts as healthy,
+// because a request that started waiting after the episode armed cannot yet
+// have waited 1s. A pool whose connections still turn over therefore sheds
+// nothing for at least 2s. If the backlog persists, shedding then ramps up
+// quickly: about 10 drops within 2s of the first one, 30 within 3s and 80
+// within 4s.
+func defaultOlapReadLoadshedConfig() LoadshedConfig {
+	cfg := defaultLoadshedConfig(time.Second)
+	cfg.IntervalRatio = 1
+	return cfg
 }
 
 // defaultTxThrottlerConfig returns the default TxThrottlerConfigFlag object based on
