@@ -46,7 +46,7 @@ func TestSnakeDisplaceVictimRules(t *testing.T) {
 	victim, ok := s.LockedDisplace(10)
 	require.True(t, ok)
 	assert.Equal(t, 80, victim)
-	assert.EqualValues(t, 1, s.ShedCount())
+	assert.Zero(t, s.ShedCount(), "a displacement is not a CoDel shed")
 
 	for _, want := range []int{50, 20} {
 		assert.True(t, s.MayDisplace(PriorityUndroppable))
@@ -60,7 +60,7 @@ func TestSnakeDisplaceVictimRules(t *testing.T) {
 	_, ok = s.LockedDisplace(PriorityUndroppable)
 	assert.False(t, ok)
 	assert.Equal(t, 1, s.Len())
-	assert.EqualValues(t, 3, s.ShedCount())
+	assert.Zero(t, s.ShedCount())
 }
 
 // Invalid arrival priorities rank as the default priority, as they do when

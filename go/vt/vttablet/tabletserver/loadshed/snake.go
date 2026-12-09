@@ -264,8 +264,10 @@ func (s *Snake[T]) MayDisplace(priority int) bool {
 // LockedDisplace makes room in a full waitlist for an arrival at priority. If
 // shedding is enabled and the arrival outranks the request CoDel would shed
 // next (lockedFindLowestPriorityDroppable), that request is removed and
-// returned so the caller can reject it as shed. Undroppable requests are never
-// displaced. Requires the caller to hold the parent mutex.
+// returned so the caller can fail it. Undroppable requests are never
+// displaced. A displacement is a waiter-cap decision, not a CoDel one, so it
+// is not counted in ShedCount or ShedByPriority; the caller counts it. Requires
+// the caller to hold the parent mutex.
 func (s *Snake[T]) LockedDisplace(priority int) (T, bool) {
 	var zero T
 	if !s.loadsheddingAllowed() {
@@ -277,10 +279,12 @@ func (s *Snake[T]) LockedDisplace(priority int) (T, bool) {
 	}
 	victim := elem.Value
 	s.q.lockedCancel(victim)
-	displaced := s.droppedValues([]*Request[T]{victim})
+	s.length.Add(-1)
+	displaced := victim.value
+	victim.value = zero
 	s.lockedObserveLengths()
 	s.lockedObserveDropping()
-	return displaced[0], true
+	return displaced, true
 }
 
 func (s *Snake[T]) CancelMatching(match func(T) bool) bool {
@@ -368,7 +372,8 @@ func (s *Snake[T]) droppedValues(requests []*Request[T]) []T {
 	return values
 }
 
-// ShedCount excludes context cancellations.
+// ShedCount counts CoDel drops. It excludes context cancellations and
+// waiter-cap displacements (LockedDisplace).
 func (s *Snake[T]) ShedCount() int64 {
 	return s.shedCount.Load()
 }
