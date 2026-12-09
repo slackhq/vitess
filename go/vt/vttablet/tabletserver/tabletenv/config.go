@@ -601,6 +601,12 @@ func (c *LoadshedConfig) SetIntervalRatio(intervalRatio float64) error {
 	return nil
 }
 
+// minLoadshedInterval is the shortest CoDel interval (target × interval ratio)
+// accepted. Shorter intervals give no useful signal and make every
+// control-law step that catches up on elapsed time proportionally more
+// expensive.
+const minLoadshedInterval = time.Millisecond
+
 func validateLoadshedConfig(target, initialTarget time.Duration, intervalRatio float64) error {
 	if target <= 0 {
 		return fmt.Errorf("target must be greater than 0 (specified value: %v)", target)
@@ -624,8 +630,8 @@ func validateLoadshedConfig(target, initialTarget time.Duration, intervalRatio f
 		{name: "initial target", target: effectiveInitialTarget},
 	} {
 		interval := float64(value.target) * intervalRatio
-		if interval < 1 || interval >= float64(math.MaxInt64) {
-			return fmt.Errorf("%s and interval ratio must produce an interval between 1ns and %v (specified values: %v, %v)", value.name, time.Duration(math.MaxInt64), value.target, intervalRatio)
+		if interval < float64(minLoadshedInterval) || interval >= float64(math.MaxInt64) {
+			return fmt.Errorf("%s and interval ratio must produce an interval between %v and %v (specified values: %v, %v)", value.name, minLoadshedInterval, time.Duration(math.MaxInt64), value.target, intervalRatio)
 		}
 	}
 	return nil

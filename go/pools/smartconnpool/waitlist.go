@@ -56,6 +56,11 @@ type waiter[C Connection] struct {
 	err  error
 	// age is the amount of cycles this client has been on the waitlist
 	age uint32
+	// request is this waiter's entry in Snake while Snake holds it, so that
+	// cancellation is O(1). It is set on every insertion into Snake, including
+	// when a mode change moves the waiter in from the legacy list. Only
+	// accessed with the waitlist mutex held.
+	request *loadshed.Request[*list.Element[waiter[C]]]
 }
 
 type waitlistQueues[C Connection] struct {
@@ -64,7 +69,6 @@ type waitlistQueues[C Connection] struct {
 	desiredMode   func() loadshed.Mode
 	activeMode    loadshed.Mode
 	transitioning atomic.Bool
-	waiterCapOn   atomic.Bool
 }
 
 type waitlist[C Connection] struct {
@@ -81,8 +85,9 @@ type waitlist[C Connection] struct {
 
 // waitForConn blocks until a connection with the given Setting is returned by another client,
 // or until the given context expires.
-// If maxWaiters is > 0, Snake is not enabled, and the waitlist already has that
-// many waiters, it returns ErrPoolWaiterCapReached immediately without blocking.
+// If maxWaiters is > 0 and the waitlist already has that many waiters, it
+// returns ErrPoolWaiterCapReached immediately without blocking, in every Snake
+// mode. Undroppable waiters count toward the cap.
 // The returned connection may _not_ have the requested Setting. This function can
 // also return a `nil` connection even if our context has expired, if the pool has
 // forced an expiration of all waiters in the waitlist.
@@ -91,7 +96,6 @@ func (wl *waitlist[C]) waitForConn(ctx context.Context, setting *Setting, closeC
 	defer wl.nodes.Put(elem)
 
 	elem.Value = waiter[C]{conn: elem.Value.conn, setting: setting}
-	var request *loadshed.Request[*list.Element[waiter[C]]]
 
 	// Fast path: reject early using an atomic read of the list length to avoid
 	// contending on the mutex under high query rates. This is racy — the count
@@ -104,13 +108,15 @@ func (wl *waitlist[C]) waitForConn(ctx context.Context, setting *Setting, closeC
 	// connections, new connections, settings stacks). There is no point in checking
 	// there when those requests can still get a connection without waiting. The cap
 	// is just for waiting.
-	if wl.waiterCapOn.Load() && wl.aboveWaiterCap(maxWaiters) && wl.desiredMode() != loadshed.ModeEnabled {
-		if !dryRun {
-			if wl.onWaiterCapReached != nil {
-				wl.onWaiterCapReached()
-			}
-			return nil, ErrPoolWaiterCapReached
+	//
+	// Rejecting here without the lock is safe in every mode. Every arrival is
+	// droppable, so it never outranks a queued waiter and there is no waiter
+	// it should displace instead of being rejected.
+	if !dryRun && wl.aboveWaiterCap(maxWaiters) {
+		if wl.onWaiterCapReached != nil {
+			wl.onWaiterCapReached()
 		}
+		return nil, ErrPoolWaiterCapReached
 	}
 
 	// If we reach this point, we are waiting, at the very least on the mutex, likely
@@ -123,8 +129,8 @@ func (wl *waitlist[C]) waitForConn(ctx context.Context, setting *Setting, closeC
 	dropped := wl.transitionLocked()
 	// Strict check: the list length may have changed since the lockless check
 	// above, so we verify again while holding the lock to guarantee the cap is
-	// never exceeded.
-	if wl.activeMode != loadshed.ModeEnabled && wl.aboveWaiterCap(maxWaiters) {
+	// never exceeded. In dry-run mode the would-be rejection is only counted.
+	if wl.aboveWaiterCap(maxWaiters) {
 		if wl.onWaiterCapReached != nil {
 			wl.onWaiterCapReached()
 		}
@@ -137,8 +143,8 @@ func (wl *waitlist[C]) waitForConn(ctx context.Context, setting *Setting, closeC
 	if wl.activeMode == loadshed.ModeOff {
 		wl.list.PushBackValue(elem)
 	} else {
-		var newlyDropped []*list.Element[waiter[C]]
-		request, newlyDropped = wl.snake.Enqueue(elem, priority)
+		request, newlyDropped := wl.snake.Enqueue(elem, priority)
+		elem.Value.request = request
 		dropped = append(dropped, newlyDropped...)
 	}
 	wl.mu.Unlock()
@@ -152,7 +158,7 @@ func (wl *waitlist[C]) waitForConn(ctx context.Context, setting *Setting, closeC
 		wl.mu.Lock()
 		dropped := wl.transitionLocked()
 		// Try to find and remove ourselves from the list.
-		removed = wl.cancelLocked(elem, request)
+		removed = wl.cancelLocked(elem)
 		wl.mu.Unlock()
 		wl.reject(dropped)
 
@@ -173,7 +179,7 @@ func (wl *waitlist[C]) waitForConn(ctx context.Context, setting *Setting, closeC
 		wl.mu.Lock()
 		dropped := wl.transitionLocked()
 		// Try to find and remove ourselves from the list.
-		removed = wl.cancelLocked(elem, request)
+		removed = wl.cancelLocked(elem)
 		wl.mu.Unlock()
 		wl.reject(dropped)
 
@@ -306,7 +312,7 @@ func (wl *waitlist[D]) tryReturnConnSlow(conn *Pooled[D]) bool {
 	return true
 }
 
-func (wl *waitlist[C]) cancelLocked(elem *list.Element[waiter[C]], request *loadshed.Request[*list.Element[waiter[C]]]) bool {
+func (wl *waitlist[C]) cancelLocked(elem *list.Element[waiter[C]]) bool {
 	if wl.activeMode == loadshed.ModeOff {
 		for current := wl.list.Front(); current != nil; current = current.Next() {
 			if current == elem {
@@ -316,14 +322,10 @@ func (wl *waitlist[C]) cancelLocked(elem *list.Element[waiter[C]], request *load
 		}
 		return false
 	}
-	if request != nil {
-		if wl.snake.Cancel(request) {
-			return true
-		}
-	}
-	return wl.snake.CancelMatching(func(candidate *list.Element[waiter[C]]) bool {
-		return candidate == elem
-	})
+	// Every insertion into Snake records the request on the waiter, so a
+	// waiter that is still queued is always found here. Cancel returns false
+	// if it was already handed a connection or shed.
+	return elem.Value.request != nil && wl.snake.Cancel(elem.Value.request)
 }
 
 func (wl *waitlist[C]) reject(waiters []*list.Element[waiter[C]]) {
@@ -333,11 +335,11 @@ func (wl *waitlist[C]) reject(waiters []*list.Element[waiter[C]]) {
 	}
 }
 
-func (wl *waitlist[C]) runDropTimer() {
+func (wl *waitlist[C]) runDropTimer(generation uint64) {
 	wl.mu.Lock()
 	dropped := wl.transitionLocked()
 	if wl.activeMode != loadshed.ModeOff {
-		dropped = append(dropped, wl.snake.LockedDropTimerFired()...)
+		dropped = append(dropped, wl.snake.LockedDropTimerFired(generation)...)
 	}
 	wl.mu.Unlock()
 	wl.reject(dropped)
@@ -358,9 +360,6 @@ func (wl *waitlist[C]) transitionLocked() []*list.Element[waiter[C]] {
 	if desiredMode == wl.activeMode {
 		return nil
 	}
-	if desiredMode == loadshed.ModeEnabled {
-		wl.waiterCapOn.Store(false)
-	}
 
 	movesQueues := (wl.activeMode == loadshed.ModeOff) != (desiredMode == loadshed.ModeOff)
 	if movesQueues {
@@ -374,19 +373,18 @@ func (wl *waitlist[C]) transitionLocked() []*list.Element[waiter[C]] {
 		for elem := wl.list.Front(); elem != nil; {
 			next := elem.Next()
 			wl.list.Remove(elem)
-			_, newlyDropped := wl.snake.EnqueueExisting(elem, loadshed.PriorityUndroppable)
+			request, newlyDropped := wl.snake.EnqueueExisting(elem, loadshed.PriorityUndroppable)
+			elem.Value.request = request
 			dropped = append(dropped, newlyDropped...)
 			elem = next
 		}
 	case wl.activeMode != loadshed.ModeOff && desiredMode == loadshed.ModeOff:
 		for _, elem := range wl.snake.Drain() {
+			elem.Value.request = nil
 			wl.list.PushBackValue(elem)
 		}
 	}
 	wl.activeMode = desiredMode
-	if desiredMode != loadshed.ModeEnabled {
-		wl.waiterCapOn.Store(true)
-	}
 	return dropped
 }
 
@@ -412,7 +410,6 @@ func (wl *waitlist[C]) init(poolName string, config PoolConfig) {
 		desiredMode: snakeConfig.Mode,
 		activeMode:  activeMode,
 	}
-	wl.waiterCapOn.Store(activeMode != loadshed.ModeEnabled)
 	wl.list.Init()
 	wl.snake = loadshed.NewSnake[*list.Element[waiter[C]]](snakeConfig)
 }
