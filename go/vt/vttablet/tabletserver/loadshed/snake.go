@@ -133,10 +133,15 @@ func (s *Snake[T]) EnqueueExisting(value T, priority int) (*Request[T], []T) {
 	return s.enqueue(value, priority, false)
 }
 
-func (s *Snake[T]) enqueue(value T, priority int, recordAcquire bool) (*Request[T], []T) {
+func (s *Snake[T]) priorityOrDefault(priority int) int {
 	if !IsValidPriority(priority) {
-		priority = s.cfg.DefaultPriority
+		return s.cfg.DefaultPriority
 	}
+	return priority
+}
+
+func (s *Snake[T]) enqueue(value T, priority int, recordAcquire bool) (*Request[T], []T) {
+	priority = s.priorityOrDefault(priority)
 	if recordAcquire && s.acquireByPriority != nil {
 		s.acquireByPriority.Add([]string{strconv.Itoa(priority)}, 1)
 	}
@@ -236,6 +241,46 @@ func (s *Snake[T]) Cancel(req *Request[T]) bool {
 	s.lockedObserveLengths()
 	s.lockedObserveDropping()
 	return true
+}
+
+// outranks reports whether an arrival at priority should displace a queued
+// droppable request at victimPriority from a full waitlist: an undroppable
+// arrival outranks every droppable request, and otherwise only a strictly
+// more important (numerically smaller) priority does. Ties do not displace.
+func outranks(priority, victimPriority int) bool {
+	return priority == PriorityUndroppable || victimPriority > priority
+}
+
+// MayDisplace reports, without the parent mutex, whether LockedDisplace could
+// find a request for an arrival at priority to displace. It reads state
+// published under the mutex and may be stale, so a true result must be
+// confirmed by LockedDisplace. A false result lets a full waitlist reject the
+// arrival without taking the mutex.
+func (s *Snake[T]) MayDisplace(priority int) bool {
+	victimPriority := int(s.q.victimPriority.Load())
+	return victimPriority != PriorityUndroppable && outranks(s.priorityOrDefault(priority), victimPriority)
+}
+
+// LockedDisplace makes room in a full waitlist for an arrival at priority. If
+// shedding is enabled and the arrival outranks the request CoDel would shed
+// next (lockedFindLowestPriorityDroppable), that request is removed and
+// returned so the caller can reject it as shed. Undroppable requests are never
+// displaced. Requires the caller to hold the parent mutex.
+func (s *Snake[T]) LockedDisplace(priority int) (T, bool) {
+	var zero T
+	if !s.loadsheddingAllowed() {
+		return zero, false
+	}
+	elem := s.q.lockedFindLowestPriorityDroppable()
+	if elem == nil || !outranks(s.priorityOrDefault(priority), elem.Value.priority) {
+		return zero, false
+	}
+	victim := elem.Value
+	s.q.lockedCancel(victim)
+	displaced := s.droppedValues([]*Request[T]{victim})
+	s.lockedObserveLengths()
+	s.lockedObserveDropping()
+	return displaced[0], true
 }
 
 func (s *Snake[T]) CancelMatching(match func(T) bool) bool {

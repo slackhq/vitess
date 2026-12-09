@@ -18,6 +18,7 @@ package loadshed
 
 import (
 	"math"
+	"sync/atomic"
 	"time"
 
 	"vitess.io/vitess/go/list"
@@ -179,6 +180,12 @@ type (
 		// least-important one is found in O(1) rather than an O(n) scan. Kept in
 		// lockstep with droppableLen: every insert/remove pairs with a ++/--.
 		droppable droppableIndex[T]
+		// victimPriority is the priority of the request
+		// lockedFindLowestPriorityDroppable returns, or PriorityUndroppable when
+		// there is none. It is published after every change to the droppable
+		// index so that callers can tell without the owner's mutex whether an
+		// arrival could displace anything (Snake.MayDisplace).
+		victimPriority atomic.Int64
 
 		cfg               CoDelConfig
 		nowNs             func() int64
@@ -229,6 +236,7 @@ func (q *CoDelQueue[T]) lockedEnqueueIf(req *Request[T], enabled bool) {
 	if req.isDroppable() {
 		q.droppableLen++
 		q.droppable.insert(req)
+		q.lockedPublishVictimPriority()
 		if !enabled {
 			q.lockedDisable()
 			return
@@ -318,6 +326,7 @@ func (q *CoDelQueue[T]) lockedRemove(r *Request[T]) {
 	if r.isDroppable() {
 		q.droppableLen--
 		q.droppable.remove(r)
+		q.lockedPublishVictimPriority()
 		if q.droppableLen == 0 && q.dropping {
 			q.dropping = false
 		}
@@ -350,6 +359,14 @@ func (q *CoDelQueue[T]) lockedFindLowestPriorityDroppable() *list.Element[*Reque
 		return nil
 	}
 	return req.codelqElem
+}
+
+func (q *CoDelQueue[T]) lockedPublishVictimPriority() {
+	priority := int64(PriorityUndroppable)
+	if elem := q.lockedFindLowestPriorityDroppable(); elem != nil {
+		priority = int64(elem.Value.priority)
+	}
+	q.victimPriority.Store(priority)
 }
 
 // lockedRunTimer runs the CoDel drop logic. It is invoked both by the backstop

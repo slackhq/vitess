@@ -19,6 +19,7 @@ package smartconnpool
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -322,9 +323,10 @@ func TestWaitlistWaiterCapIsHardCeilingInEveryMode(t *testing.T) {
 	}
 }
 
-// At the cap in enabled mode an arrival does not outrank any queued waiter, so
-// it is rejected and the queue is left alone. Undroppable waiters (moved in
-// from the legacy list) count toward the cap and are never displaced.
+// At the cap in enabled mode an arrival that only ties the least important
+// queued waiter is rejected and the queue is left alone. Undroppable waiters
+// (moved in from the legacy list) count toward the cap and are never
+// displaced.
 func TestWaitlistWaiterCapEnabledRejectsArrivalAndKeepsQueue(t *testing.T) {
 	for _, tt := range []struct {
 		name        string
@@ -363,6 +365,161 @@ func TestWaitlistWaiterCapEnabledRejectsArrivalAndKeepsQueue(t *testing.T) {
 			}
 		})
 	}
+}
+
+// With Snake enabled, an arrival at the cap displaces the waiter Snake would
+// shed next if it outranks it: it is undroppable, or strictly more important.
+// The displaced waiter fails with ErrPoolLoadShed. Ties and less important
+// arrivals are rejected, and undroppable waiters are never displaced.
+func TestWaitlistWaiterCapDisplacesOutrankedWaiters(t *testing.T) {
+	wl := waitlist[*TestConn]{}
+	wl.init("ConnPool", newMutableTestPoolConfig(loadshed.ModeEnabled))
+	var capped atomic.Int32
+	wl.onWaiterCapReached = func() { capped.Add(1) }
+
+	const maxWaiters = 3
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	// Results of the droppable waiters by priority, and of the undroppable ones.
+	results := map[int]chan error{}
+	var undroppable []chan error
+	queue := func(priority int) {
+		errs := waitlistWaiters(&wl, ctx, make(chan struct{}), 1, maxWaiters, priority, false)
+		if priority == loadshed.PriorityUndroppable {
+			undroppable = append(undroppable, errs)
+		} else {
+			results[priority] = errs
+		}
+	}
+	for i, priority := range []int{20, 50, 80} {
+		queue(priority)
+		require.Eventually(t, func() bool {
+			return wl.numWaiting() == i+1
+		}, 5*time.Second, time.Millisecond)
+	}
+
+	arrivals := int32(0)
+	for _, priority := range []int{80, 90} {
+		arrivals++
+		assert.ErrorIs(t, arriveAtCap(t, &wl, ctx, maxWaiters, priority), ErrPoolWaiterCapReached, "priority %d", priority)
+	}
+
+	// Each arrival displaces the least important droppable waiter left.
+	for _, step := range []struct{ arrival, victim int }{
+		{arrival: 10, victim: 80},
+		{arrival: loadshed.PriorityUndroppable, victim: 50},
+		{arrival: loadshed.PriorityUndroppable, victim: 20},
+		{arrival: loadshed.PriorityUndroppable, victim: 10},
+	} {
+		arrivals++
+		queue(step.arrival)
+		assert.ErrorIs(t, receiveErr(t, results[step.victim]), ErrPoolLoadShed, "arrival %d should displace %d", step.arrival, step.victim)
+		require.Eventually(t, func() bool {
+			return wl.numWaiting() == maxWaiters
+		}, 5*time.Second, time.Millisecond)
+	}
+
+	// Only undroppable waiters are left, and they are never displaced.
+	arrivals++
+	assert.ErrorIs(t, arriveAtCap(t, &wl, ctx, maxWaiters, loadshed.PriorityUndroppable), ErrPoolWaiterCapReached)
+	assert.Equal(t, maxWaiters, wl.numWaiting())
+	assert.EqualValues(t, 4, wl.snake.ShedCount())
+	assert.Equal(t, arrivals, capped.Load(), "every arrival at the cap is counted")
+
+	cancel()
+	for _, errs := range undroppable {
+		assert.ErrorIs(t, receiveErr(t, errs), context.Canceled)
+	}
+}
+
+// Only enabled mode displaces; off and shadow reject even an undroppable
+// arrival, and dry-run admits it without displacing anyone.
+func TestWaitlistWaiterCapDisplacementOnlyWhenEnforcedAndEnabled(t *testing.T) {
+	for _, tt := range []struct {
+		mode   loadshed.Mode
+		dryRun bool
+	}{
+		{mode: loadshed.ModeOff},
+		{mode: loadshed.ModeShadow},
+		{mode: loadshed.ModeEnabled, dryRun: true},
+	} {
+		t.Run(fmt.Sprintf("%s dry-run=%v", tt.mode, tt.dryRun), func(t *testing.T) {
+			wl := waitlist[*TestConn]{}
+			wl.init("ConnPool", newMutableTestPoolConfig(tt.mode))
+			var capped atomic.Int32
+			wl.onWaiterCapReached = func() { capped.Add(1) }
+
+			const maxWaiters = 2
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			errs := waitlistWaiters(&wl, ctx, make(chan struct{}), maxWaiters, maxWaiters, leastImportantPriority, tt.dryRun)
+			require.Eventually(t, func() bool {
+				return wl.numWaiting() == maxWaiters
+			}, 5*time.Second, time.Millisecond)
+
+			arrival := waitlistWaiters(&wl, ctx, make(chan struct{}), 1, maxWaiters, loadshed.PriorityUndroppable, tt.dryRun)
+			if tt.dryRun {
+				require.Eventually(t, func() bool {
+					return wl.numWaiting() == maxWaiters+1
+				}, 5*time.Second, time.Millisecond)
+			} else {
+				assert.ErrorIs(t, receiveErr(t, arrival), ErrPoolWaiterCapReached)
+				assert.Equal(t, maxWaiters, wl.numWaiting())
+			}
+			assert.Zero(t, wl.snake.ShedCount())
+			assert.Equal(t, int32(1), capped.Load())
+
+			cancel()
+			for range maxWaiters {
+				assert.ErrorIs(t, receiveErr(t, errs), context.Canceled)
+			}
+			if tt.dryRun {
+				assert.ErrorIs(t, receiveErr(t, arrival), context.Canceled)
+			}
+		})
+	}
+}
+
+// The lock-free rejection stays priority-aware: an arrival that cannot
+// displace anyone is rejected without the waitlist mutex, while one that can
+// waits for the mutex and then displaces.
+func TestWaitlistWaiterCapLockFreeRejectIsPriorityAware(t *testing.T) {
+	wl := waitlist[*TestConn]{}
+	wl.init("ConnPool", newMutableTestPoolConfig(loadshed.ModeEnabled))
+
+	const maxWaiters = 2
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	errs := waitlistWaiters(&wl, ctx, make(chan struct{}), maxWaiters, maxWaiters, 50, false)
+	require.Eventually(t, func() bool {
+		return wl.numWaiting() == maxWaiters
+	}, 5*time.Second, time.Millisecond)
+
+	wl.mu.Lock()
+	for _, priority := range []int{50, 70} {
+		select {
+		case err := <-waitlistWaiters(&wl, ctx, make(chan struct{}), 1, maxWaiters, priority, false):
+			assert.ErrorIs(t, err, ErrPoolWaiterCapReached)
+		case <-time.After(5 * time.Second):
+			assert.Fail(t, "arrival that cannot displace waited for the waitlist mutex", "priority %d", priority)
+		}
+	}
+	displacing := waitlistWaiters(&wl, ctx, make(chan struct{}), 1, maxWaiters, 10, false)
+	select {
+	case err := <-displacing:
+		assert.Fail(t, "arrival that can displace was rejected without the mutex", "err %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	wl.mu.Unlock()
+
+	assert.ErrorIs(t, receiveErr(t, errs), ErrPoolLoadShed)
+	require.Eventually(t, func() bool {
+		return wl.numWaiting() == maxWaiters
+	}, 5*time.Second, time.Millisecond)
+
+	cancel()
+	assert.ErrorIs(t, receiveErr(t, errs), context.Canceled)
+	assert.ErrorIs(t, receiveErr(t, displacing), context.Canceled)
 }
 
 // Dry-run never rejects, but counts each arrival that the cap would have
