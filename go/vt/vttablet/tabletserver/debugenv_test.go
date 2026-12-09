@@ -125,6 +125,7 @@ func TestDebugEnvLoadshedParamsRejectInvalidValues(t *testing.T) {
 		value string
 	}{
 		{name: "LoadshedOltpReadTarget", value: "0s"},
+		{name: "LoadshedOltpReadTarget", value: "10us"},
 		{name: "LoadshedOlapReadInitialTarget", value: "-1ns"},
 		{name: "LoadshedTxIntervalRatio", value: "NaN"},
 	} {

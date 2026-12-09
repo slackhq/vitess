@@ -17,6 +17,7 @@ limitations under the License.
 package loadshed
 
 import (
+	"slices"
 	"time"
 
 	"vitess.io/vitess/go/stats"
@@ -44,6 +45,19 @@ var loadshedBucketCutoffs = durationNanos(
 
 var intervalBucketCutoffs = loadshedBucketCutoffs
 
+// longWaitBucketCutoffs extends loadshedBucketCutoffs to 60s for pools whose
+// connections are held for seconds, where waits and CoDel intervals routinely
+// exceed the 500ms top cutoff.
+var longWaitBucketCutoffs = append(slices.Clone(loadshedBucketCutoffs), durationNanos(
+	time.Second,
+	2*time.Second,
+	5*time.Second,
+	10*time.Second,
+	20*time.Second,
+	30*time.Second,
+	60*time.Second,
+)...)
+
 var lengthBucketCutoffs = []int64{1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096}
 
 func durationNanos(ds ...time.Duration) []int64 {
@@ -57,6 +71,18 @@ func durationNanos(ds ...time.Duration) []int64 {
 // PublishStats is separate from NewSnake because duplicate registration panics.
 // Each Snake needs a unique prefix because the Exporter label is already the tablet name.
 func PublishStats[T any](exporter statsExporter, prefix string, s *Snake[T]) {
+	publishStats(exporter, prefix, s, loadshedBucketCutoffs, intervalBucketCutoffs)
+}
+
+// PublishLongWaitStats is PublishStats for a pool whose connections are held
+// for seconds, such as the stream pool. Its sojourn and interval histograms
+// extend to 60s so that waits around a target of a second or more still land
+// in finite buckets.
+func PublishLongWaitStats[T any](exporter statsExporter, prefix string, s *Snake[T]) {
+	publishStats(exporter, prefix, s, longWaitBucketCutoffs, longWaitBucketCutoffs)
+}
+
+func publishStats[T any](exporter statsExporter, prefix string, s *Snake[T], sojournCutoffs, intervalCutoffs []int64) {
 	exporter.NewCounterFunc(prefix+"ShedCount", "Cumulative requests shed by the Snake load shedder", func() int64 {
 		return s.ShedCount()
 	})
@@ -68,10 +94,10 @@ func PublishStats[T any](exporter statsExporter, prefix string, s *Snake[T]) {
 	exporter.NewCounterFunc(prefix+"InitialTargetShadow20xCensoredCount", "Cumulative fixed-20x initial-target shadow bursts censored because shadow mode ended before an outcome was known", func() int64 {
 		return s.initialTargetShadowCensored.Load()
 	})
-	s.sojourn = exporter.NewHistogram(prefix+"SojournNs", "Distribution of Snake queue wait before dequeue, in nanoseconds", loadshedBucketCutoffs)
+	s.sojourn = exporter.NewHistogram(prefix+"SojournNs", "Distribution of Snake queue wait before dequeue, in nanoseconds", sojournCutoffs)
 	s.queueLen = exporter.NewHistogram(prefix+"QueueLenObserved", "Distribution of Snake CoDel queue length, sampled at each change", lengthBucketCutoffs)
 	s.droppableLen = exporter.NewHistogram(prefix+"DroppableLenObserved", "Distribution of Snake CoDel droppable queue length, sampled at each change", lengthBucketCutoffs)
-	s.interval = exporter.NewHistogram(prefix+"IntervalObservedNs", "Distribution of Snake CoDel control interval in nanoseconds, sampled at each timer fire", intervalBucketCutoffs)
+	s.interval = exporter.NewHistogram(prefix+"IntervalObservedNs", "Distribution of Snake CoDel control interval in nanoseconds, sampled at each timer fire", intervalCutoffs)
 	s.dropCount = exporter.NewHistogram(prefix+"DropCountObserved", "Distribution of Snake CoDel drop count (control-law state), sampled at each timer fire", lengthBucketCutoffs)
 	s.timerLag = exporter.NewHistogram(prefix+"DropTimerLagNs", "Distribution of how late the Snake CoDel drop timer fired versus its scheduled time, in nanoseconds; high values mean shedding decisions are delayed under CPU contention", loadshedBucketCutoffs)
 

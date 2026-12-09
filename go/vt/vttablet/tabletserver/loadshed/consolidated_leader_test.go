@@ -43,7 +43,7 @@ func newLeaderTestSnake(mode Mode) (*Snake[string], *testClock) {
 
 func fireAfterInterval(s *Snake[string], clock *testClock) []string {
 	clock.advance(leaderTestDropIntervalNs)
-	return s.LockedDropTimerFired()
+	return s.LockedDropTimerFired(s.dropTimerGen)
 }
 
 // requireIndexesConsistent checks that every droppable request is in exactly

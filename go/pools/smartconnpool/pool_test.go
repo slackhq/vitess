@@ -1030,6 +1030,100 @@ func TestPoolLoadShedPropagation(t *testing.T) {
 	}
 }
 
+// TestPoolStalledShedsAfterMicroBursts checks the backstop drop timer, which
+// is the only thing that sheds when every connection is held and no Get or Put
+// reaches the waitlist. Two short bursts less than one interval apart move the
+// next drop time past the already-armed timer; the timer must still keep
+// firing until the backlog is shed down to the floor.
+func TestPoolStalledShedsAfterMicroBursts(t *testing.T) {
+	var state TestState
+
+	p := NewPool(&Config[*TestConn]{
+		Capacity:    2,
+		IdleTimeout: time.Second,
+		LogWait:     state.LogWait,
+		PoolName:    "ConnPool",
+		PoolConfig:  defaultTimingPoolConfig{},
+	}).Open(newConnector(&state), nil)
+	t.Cleanup(p.Close)
+
+	var held [2]*Pooled[*TestConn]
+	for i := range held {
+		conn, err := p.Get(t.Context(), nil)
+		require.NoError(t, err)
+		held[i] = conn
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	released := false
+	release := func() {
+		if released {
+			return
+		}
+		released = true
+		cancel()
+		for _, conn := range held {
+			conn.Recycle()
+		}
+	}
+	t.Cleanup(release)
+
+	// A micro-burst: one waiter queues and is served at once by a returned
+	// connection, which the test then holds again.
+	microBurst := func() {
+		got := make(chan *Pooled[*TestConn], 1)
+		go func() {
+			conn, err := p.GetWithPriority(ctx, nil, 100, "")
+			assert.NoError(t, err)
+			got <- conn
+		}()
+		require.Eventually(t, func() bool {
+			return p.wait.numWaiting() == 1
+		}, 5*time.Second, time.Millisecond)
+		held[0].Recycle()
+		held[0] = <-got
+		require.NotNil(t, held[0])
+	}
+	microBurst()
+	time.Sleep(50 * time.Millisecond)
+	microBurst()
+
+	// Stall: queue droppable waiters (plain Get is undroppable) and make no
+	// further Get or Put calls.
+	const (
+		waiters = 30
+		floor   = 4
+	)
+	errs := make(chan error, waiters)
+	for range waiters {
+		go func() {
+			conn, err := p.GetWithPriority(ctx, nil, 100, "")
+			if conn != nil {
+				conn.Recycle()
+			}
+			errs <- err
+		}()
+	}
+
+	// With a 100ms interval the backlog reaches the floor in about four
+	// intervals; allow generous slack for slow or loaded test machines.
+	deadline := time.After(3 * time.Second)
+	for shed := 0; shed < waiters-floor; shed++ {
+		select {
+		case err := <-errs:
+			require.ErrorIs(t, err, ErrPoolLoadShed)
+		case <-deadline:
+			require.Failf(t, "backstop timer stopped shedding", "shed %d of %d waiters above the floor", shed, waiters-floor)
+		}
+	}
+	assert.Equal(t, floor, p.wait.numWaiting())
+
+	release()
+	for range floor {
+		assert.NotErrorIs(t, <-errs, ErrPoolLoadShed)
+	}
+}
+
 func TestExpired(t *testing.T) {
 	var state TestState
 

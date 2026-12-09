@@ -97,6 +97,41 @@ func TestPublishStatsRegistersIsolatedMetrics(t *testing.T) {
 	assert.Len(t, exporter.histograms, 14)
 }
 
+func TestPublishLongWaitStatsExtendsTimeBuckets(t *testing.T) {
+	exporter := newFakeExporter()
+	short := NewSnake[string](defaultSnakeConfig())
+	long := NewSnake[string](defaultSnakeConfig())
+	PublishStats(exporter, "SnakeShort", short)
+	PublishLongWaitStats(exporter, "SnakeLong", long)
+
+	// The long-wait cutoffs extend the default ones, so buckets shared by both
+	// keep the same boundaries.
+	for _, suffix := range []string{"SojournNs", "IntervalObservedNs"} {
+		shortCutoffs := exporter.histograms["SnakeShort"+suffix].Cutoffs()
+		longCutoffs := exporter.histograms["SnakeLong"+suffix].Cutoffs()
+		assert.Equal(t, int64(500*time.Millisecond), shortCutoffs[len(shortCutoffs)-1], suffix)
+		assert.Equal(t, int64(60*time.Second), longCutoffs[len(longCutoffs)-1], suffix)
+		assert.Equal(t, shortCutoffs, longCutoffs[:len(shortCutoffs)], suffix)
+		assert.Contains(t, longCutoffs, int64(time.Second), suffix)
+	}
+	assert.Same(t, exporter.histograms["SnakeLongSojournNs"], long.sojourn)
+	assert.Same(t, exporter.histograms["SnakeLongIntervalObservedNs"], long.interval)
+
+	// Timer lag measures scheduling delay, not waits, so it keeps the default
+	// cutoffs. The count histograms do not depend on time at all.
+	for _, suffix := range []string{"DropTimerLagNs", "QueueLenObserved", "DroppableLenObserved", "DropCountObserved", "InitialTargetShadow20xMs"} {
+		assert.Equal(t, exporter.histograms["SnakeShort"+suffix].Cutoffs(), exporter.histograms["SnakeLong"+suffix].Cutoffs(), suffix)
+	}
+
+	// A 30s wait lands in a finite bucket instead of +Inf.
+	for prefix, wantInf := range map[string]int64{"SnakeShort": 1, "SnakeLong": 0} {
+		sojourn := exporter.histograms[prefix+"SojournNs"]
+		sojourn.Add(int64(30 * time.Second))
+		buckets := sojourn.Buckets()
+		assert.Equal(t, wantInf, buckets[len(buckets)-1], prefix)
+	}
+}
+
 func TestPublishStatsShedCountTracksDropsNotCancellation(t *testing.T) {
 	snake, clock, exporter := newStatsTestSnake()
 	shedCount := exporter.counters["SnakeTestShedCount"]
@@ -110,7 +145,7 @@ func TestPublishStatsShedCountTracksDropsNotCancellation(t *testing.T) {
 		snake.Enqueue("", 1, "")
 	}
 	clock.advance(20)
-	dropped := snake.LockedDropTimerFired()
+	dropped := snake.LockedDropTimerFired(snake.dropTimerGen)
 
 	require.NotEmpty(t, dropped)
 	assert.Equal(t, int64(len(dropped)), shedCount())
@@ -151,7 +186,7 @@ func TestPublishStatsRecordsDropTimerLag(t *testing.T) {
 
 	snake.lockedScheduleDropTimer(int64(10 * time.Millisecond))
 	clock.advance(int64(14 * time.Millisecond))
-	snake.LockedDropTimerFired()
+	snake.LockedDropTimerFired(snake.dropTimerGen)
 
 	lag := exporter.histograms["SnakeTestDropTimerLagNs"]
 	assert.Equal(t, int64(1), lag.Count())
