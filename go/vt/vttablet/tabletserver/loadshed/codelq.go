@@ -155,10 +155,18 @@ type (
 		dropNextNs   int64
 		count        int
 		droppableLen int
-		// droppable indexes the droppable queue entries by priority so the
-		// least-important one is found in O(1) rather than an O(n) scan. Kept in
-		// lockstep with droppableLen: every insert/remove pairs with a ++/--.
+		// droppable indexes the droppable queue entries that have no
+		// consolidated followers by priority, so the least-important one is
+		// found in O(1) rather than an O(n) scan. droppableLen counts the
+		// entries of droppable and leaders together: every insert into or
+		// remove from either pairs with a ++/--, while a move between the two
+		// leaves it unchanged. The keep-droppable floor applies to that total.
 		droppable droppableIndex[T]
+		// leaders indexes, the same way, the droppable entries that have at least
+		// one consolidated follower. Shedding a leader fails all of its
+		// followers, so victims are taken from leaders only once droppable is
+		// empty.
+		leaders droppableIndex[T]
 
 		priorityInheritors map[string]*Request[T]
 
@@ -184,6 +192,7 @@ func newCoDelQueue[T any](cfg CoDelConfig, nowNs func() int64, scheduleDropTimer
 		stopDropTimer:      stopDropTimer,
 	}
 	q.droppable.init()
+	q.leaders.init()
 	return q
 }
 
@@ -214,7 +223,7 @@ func (q *CoDelQueue[T]) lockedEnqueueIf(req *Request[T], enabled bool) {
 
 	if req.isDroppable() {
 		q.droppableLen++
-		q.droppable.insert(req)
+		q.lockedIndexOf(req).insert(req)
 		if !enabled {
 			q.lockedDisable()
 			return
@@ -286,10 +295,63 @@ func (q *CoDelQueue[T]) lockedRemove(r *Request[T]) {
 
 func (q *CoDelQueue[T]) lockedRemoveDroppable(r *Request[T]) {
 	q.droppableLen--
-	q.droppable.remove(r)
+	q.lockedIndexOf(r).remove(r)
 	if q.droppableLen == 0 && q.dropping {
 		q.dropping = false
 	}
+}
+
+// lockedIndexOf returns the index that holds droppable request r: leaders if it
+// has consolidated followers, droppable otherwise. Callers that change
+// r.followers or r.priority must remove r from its index first and re-insert it
+// afterwards.
+func (q *CoDelQueue[T]) lockedIndexOf(r *Request[T]) *droppableIndex[T] {
+	if r.followers > 0 {
+		return &q.leaders
+	}
+	return &q.droppable
+}
+
+// lockedAddFollower registers a consolidated follower of the given priority
+// with queued request r. r inherits the follower's priority if it is more
+// important, becoming undroppable for an undroppable follower, and a droppable
+// r moves to the leaders index.
+func (q *CoDelQueue[T]) lockedAddFollower(r *Request[T], priority int) {
+	if !r.isDroppable() {
+		r.followers++
+		return
+	}
+	if priority == PriorityUndroppable {
+		q.lockedRemoveDroppable(r)
+		r.priority = priority
+		r.followers++
+		return
+	}
+	if r.followers > 0 && priority >= r.priority {
+		// Already a leader at this priority or a more important one.
+		r.followers++
+		return
+	}
+	q.lockedIndexOf(r).remove(r)
+	r.priority = min(r.priority, priority)
+	r.followers++
+	q.leaders.insert(r)
+}
+
+// lockedRemoveFollower deregisters one consolidated follower of queued request
+// r. When r has no followers left it moves back to the droppable index, keeping
+// any inherited priority. No-op once r has left the queue.
+func (q *CoDelQueue[T]) lockedRemoveFollower(r *Request[T]) {
+	if r.codelqElem == nil || r.followers == 0 {
+		return
+	}
+	if !r.isDroppable() || r.followers > 1 {
+		r.followers--
+		return
+	}
+	q.leaders.remove(r)
+	r.followers = 0
+	q.droppable.insert(r)
 }
 
 func (q *CoDelQueue[T]) lockedDequeue(r *Request[T]) {
@@ -302,11 +364,16 @@ func (q *CoDelQueue[T]) lockedDequeue(r *Request[T]) {
 	q.lockedRemove(r)
 }
 
-// lockedFindLowestPriorityDroppable finds the least-important droppable
-// element in the queue — the oldest one at the highest numeric priority — or
-// nil if none exists. O(1) via the droppable priority index.
+// lockedFindLowestPriorityDroppable finds the next element to shed, or nil if
+// no droppable element exists. Droppable elements without consolidated
+// followers go first, least important (oldest one at the highest numeric
+// priority) first; leaders with followers are considered only when none of
+// those is left, in the same order. O(1) via the two priority indexes.
 func (q *CoDelQueue[T]) lockedFindLowestPriorityDroppable() *list.Element[*Request[T]] {
 	req := q.droppable.max()
+	if req == nil {
+		req = q.leaders.max()
+	}
 	if req == nil {
 		return nil
 	}

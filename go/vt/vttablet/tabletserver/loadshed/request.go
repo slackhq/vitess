@@ -29,8 +29,15 @@ type (
 		value              T
 
 		priorityInheritanceKey string
+		// followers counts the consolidated followers registered with this
+		// request while it is queued (see Snake.LockedMaybeInheritPriority).
+		// Shedding the request fails every follower too, so a droppable request
+		// with followers lives in the queue's leaders index rather than its
+		// droppable index, and is shed only once no droppable request without
+		// followers is left.
+		followers int
 
-		// bucketElem locates this request in the droppableIndex while it is a
+		// bucketElem locates this request in a droppableIndex while it is a
 		// droppable queue entry: it is the request's node in its priority
 		// bucket's FIFO list, enabling O(1) removal. bucketIdx is the bucket that
 		// node lives in. bucketElem is nil when the request is not indexed

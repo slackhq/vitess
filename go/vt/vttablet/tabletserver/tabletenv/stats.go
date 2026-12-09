@@ -53,6 +53,10 @@ type Stats struct {
 	QueryTimingsByErrorCode *servenv.TimingsWrapper
 
 	ConsolidatorWaiterCapRejectCount *stats.Counter
+	// SnakeOltpReadShedFollowersCount counts consolidated followers that failed
+	// because the Snake load shedder shed their leader while it waited for an
+	// OLTP read connection. SnakeOltpReadShedCount counts each shed leader once.
+	SnakeOltpReadShedFollowersCount *stats.Counter
 
 	// Atomic Transactions
 	Unresolved         *stats.GaugesWithSingleLabel
@@ -110,6 +114,7 @@ func NewStats(exporter *servenv.Exporter) *Stats {
 		QueryTimingsByErrorCode: exporter.NewTimings("QueryTimingsByErrorCode", "Query timings broken down by result error code (OK for successful queries)", "ErrorCode"),
 
 		ConsolidatorWaiterCapRejectCount: exporter.NewCounter("ConsolidatorWaiterCapRejectCount", "Number of queries that hit the consolidator waiter cap with reject method"),
+		SnakeOltpReadShedFollowersCount:  exporter.NewCounter("SnakeOltpReadShedFollowersCount", "Cumulative consolidated followers failed because the Snake load shedder shed their leader; SnakeOltpReadShedCount counts each shed leader once"),
 
 		Unresolved:         exporter.NewGaugesWithSingleLabel("UnresolvedTransaction", "Current unresolved transactions", "ManagerType"),
 		CommitPreparedFail: exporter.NewCountersWithSingleLabel("CommitPreparedFail", "failed prepared transactions commit", "FailureType"),

@@ -229,20 +229,29 @@ func (s *Snake[T]) Cancel(req *Request[T]) bool {
 	return true
 }
 
-func (s *Snake[T]) LockedMaybeInheritPriority(priorityInheritanceKey string, priority int) {
+// LockedMaybeInheritPriority registers a consolidated follower of the given
+// priority with the leader queued under priorityInheritanceKey, if any, and
+// returns the leader's request (nil if no such leader is queued). The leader
+// inherits the follower's priority if it is more important. Because shedding
+// the leader fails its followers too, a droppable leader with followers is shed
+// only after every droppable request without followers.
+func (s *Snake[T]) LockedMaybeInheritPriority(priorityInheritanceKey string, priority int) *Request[T] {
 	req := s.q.priorityInheritors[priorityInheritanceKey]
-	if req == nil || !req.isDroppable() {
-		return
+	if req == nil {
+		return nil
 	}
-	if priority == PriorityUndroppable {
-		s.q.lockedRemoveDroppable(req)
-		req.priority = priority
-		s.lockedObserveDropping()
-	} else if priority < req.priority {
-		s.q.droppable.remove(req)
-		req.priority = priority
-		s.q.droppable.insert(req)
-	}
+	s.q.lockedAddFollower(req, priority)
+	s.lockedObserveDropping()
+	return req
+}
+
+// LockedReleaseFollower deregisters a follower that LockedMaybeInheritPriority
+// registered with leader, for a follower that stops waiting while its leader is
+// still queued. A leader left without followers becomes an ordinary droppable
+// request again but keeps any inherited priority. No-op once the leader has
+// left the queue.
+func (s *Snake[T]) LockedReleaseFollower(leader *Request[T]) {
+	s.q.lockedRemoveFollower(leader)
 }
 
 func (s *Snake[T]) CancelMatching(match func(T) bool) bool {

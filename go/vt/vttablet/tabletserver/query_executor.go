@@ -745,11 +745,18 @@ func (qre *QueryExecutor) execSelect() (*sqltypes.Result, error) {
 			waiterCap := qre.tsv.consolidatorWaiterCap.Load()
 			if waiterCap == 0 || qre.tsv.qe.consolidator.TotalWaiterCount() <= waiterCap {
 				qre.logStats.QuerySources |= tabletenv.QuerySourceConsolidator
+				// Registers this follower with its queued leader, which Snake then
+				// sheds last. Wait is not cancellable and the leader broadcasts only
+				// after leaving the waitlist, so a follower never stops waiting on a
+				// queued leader and needs no deregistration.
 				qre.tsv.qe.conns.MaybeInheritPriority(sqlWithoutComments, qre.getConnPriority())
 				startTime := time.Now()
 				q.Wait()
 				qre.tsv.stats.WaitTimings.Record("Consolidations", startTime)
 				q.AddWaiterCounter(-1)
+				if errors.Is(q.Err(), errLoadShed) {
+					qre.tsv.stats.SnakeOltpReadShedFollowersCount.Add(1)
+				}
 			} else {
 				// Waiter cap exceeded, handle based on configured method
 				if qre.tsv.config.ConsolidatorQueryWaiterCapMethod == "reject" {
