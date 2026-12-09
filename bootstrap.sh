@@ -186,12 +186,13 @@ install_zookeeper() {
 	local zk="zookeeper-$version"
 	local file="apache-${zk}-bin.tar.gz"
 
-	# SHA512 checksum for Zookeeper 3.9.5 from Apache archives.
-	local sha512="baa1c21dda4d57238fca751e4fa2bbf1daff9a28612b125e497dccd5c188ee6449e2f79947e474c2dd4d19992789d4d36b27b1ba2feb80c2b0c45e7df0e22aa8"
+	# SHA512 checksum for Zookeeper 3.9.7 from Apache archives.
+	local sha512="69ce6bf0b6df9a9ecdf080bdc15758eef97ef176a88f1408214f2327fe6e5349fedf738031977e6fc2f52cb636b45779653389a6bfda75be9c82dd3e72f24f25"
 
 	# dlcdn.apache.org only serves current releases; fall back to archive.apache.org for older versions.
-	"${VTROOT}/tools/wget-retry" -q "https://dlcdn.apache.org/zookeeper/${zk}/${file}" || \
-		"${VTROOT}/tools/wget-retry" -q "https://archive.apache.org/dist/zookeeper/${zk}/${file}"
+	# Tries must be bounded: wget-retry retries a 404 forever by default and the fallback would never run.
+	"${VTROOT}/tools/wget-retry" -q -t 3 -O "$file" "https://dlcdn.apache.org/zookeeper/${zk}/${file}" || \
+		"${VTROOT}/tools/wget-retry" -q -t 3 -O "$file" "https://archive.apache.org/dist/zookeeper/${zk}/${file}"
 	verify_sha512 "$dist/$file" "$sha512"
 	tar -xzf "$dist/$file"
 	mkdir -p "$dist"/lib
