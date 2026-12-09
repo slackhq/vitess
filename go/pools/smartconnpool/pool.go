@@ -94,6 +94,10 @@ func (m *Metrics) ResetSettingCount() int64 {
 	return m.resetSetting.Load()
 }
 
+// WaiterCapRejected counts requests failed because the waiter cap was reached:
+// arrivals rejected with ErrPoolWaiterCapReached plus queued waiters displaced
+// by a more important arrival. Each arrival at the cap counts once. In dry-run
+// mode nothing fails, and it counts the arrivals that would have.
 func (m *Metrics) WaiterCapRejected() int64 {
 	return m.waiterCapRejected.Load()
 }
@@ -999,7 +1003,7 @@ func (pool *ConnPool[C]) RegisterStats(stats *servenv.Exporter, name string) {
 	stats.NewCounterFunc(name+"GetSetting", "Tablet server conn pool get with setting count", func() int64 {
 		return pool.Metrics.GetSettingCount()
 	})
-	stats.NewCounterFunc(name+"WaiterCapRejected", "Tablet server conn pool waiter cap rejected", func() int64 {
+	stats.NewCounterFunc(name+"WaiterCapRejected", "Requests failed because the tablet server conn pool waiter cap was reached: rejected arrivals plus waiters displaced by more important arrivals (in dry-run, requests that would have failed)", func() int64 {
 		return pool.Metrics.WaiterCapRejected()
 	})
 	stats.NewCounterFunc(name+"DiffSetting", "Number of times pool applied different setting", func() int64 {
