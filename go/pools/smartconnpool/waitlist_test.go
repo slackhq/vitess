@@ -219,82 +219,241 @@ func TestWaitlistWaiterCap(t *testing.T) {
 	}
 }
 
-func TestWaitlistWaiterCapDisabledWhenSnakeEnabled(t *testing.T) {
-	wl := waitlist[*TestConn]{}
-	config := newMutableTestPoolConfig(loadshed.ModeOff)
-	wl.init("", config)
+var allSnakeModes = []loadshed.Mode{loadshed.ModeOff, loadshed.ModeShadow, loadshed.ModeEnabled}
 
-	capReachedCount := atomic.Int32{}
-	wl.onWaiterCapReached = func() {
-		capReachedCount.Add(1)
-	}
-
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
-	const (
-		maxWaiters = 1
-		waiters    = 2
-	)
-
-	errs := make(chan error, waiters)
-	go func() {
-		_, err := wl.waitForConn(ctx, nil, make(chan struct{}), maxWaiters, false)
-		errs <- err
-	}()
-	require.Eventually(t, func() bool {
-		return wl.numWaiting() == maxWaiters
-	}, time.Second, 5*time.Millisecond)
-
-	config.setMode(loadshed.ModeEnabled)
-	go func() {
-		_, err := wl.waitForConn(ctx, nil, make(chan struct{}), maxWaiters, false)
-		errs <- err
-	}()
-
-	require.Eventually(t, func() bool {
-		return wl.numWaiting() == waiters
-	}, time.Second, 5*time.Millisecond)
-	assert.Zero(t, capReachedCount.Load())
-
-	config.setMode(loadshed.ModeShadow)
-	_, err := wl.waitForConn(ctx, nil, make(chan struct{}), maxWaiters, false)
-	assert.ErrorIs(t, err, ErrPoolWaiterCapReached)
-	assert.Equal(t, int32(1), capReachedCount.Load())
-
-	cancel()
-	for range waiters {
-		assert.NotErrorIs(t, <-errs, ErrPoolWaiterCapReached)
-	}
-}
-
-func TestWaitlistWaiterCapDisabledWhenSnakeStartsEnabled(t *testing.T) {
-	wl := waitlist[*TestConn]{}
-	wl.init("", newMutableTestPoolConfig(loadshed.ModeEnabled))
-
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
-	const (
-		maxWaiters = 1
-		waiters    = 2
-	)
-
-	errs := make(chan error, waiters)
-	for range waiters {
+// waitlistWaiters starts n waitForConn calls and returns their results.
+func waitlistWaiters(wl *waitlist[*TestConn], ctx context.Context, poolClose chan struct{}, n int, maxWaiters uint, dryRun bool) chan error {
+	errs := make(chan error, n)
+	for range n {
 		go func() {
-			_, err := wl.waitForConn(ctx, nil, make(chan struct{}), maxWaiters, false)
+			_, err := wl.waitForConn(ctx, nil, poolClose, maxWaiters, dryRun)
 			errs <- err
 		}()
 	}
+	return errs
+}
 
+// receiveErr returns the next result from errs, failing the test instead of
+// hanging if none arrives.
+func receiveErr(t *testing.T, errs chan error) error {
+	t.Helper()
+	select {
+	case err := <-errs:
+		return err
+	case <-time.After(10 * time.Second):
+		require.Fail(t, "timed out waiting for a waiter to return")
+		return nil
+	}
+}
+
+// arriveAtCap makes one more waitForConn call and returns its result, failing
+// instead of hanging if the call queues rather than being rejected.
+func arriveAtCap(t *testing.T, wl *waitlist[*TestConn], ctx context.Context, maxWaiters uint) error {
+	t.Helper()
+	return receiveErr(t, waitlistWaiters(wl, ctx, make(chan struct{}), 1, maxWaiters, false))
+}
+
+// Concurrent arrivals never push the waitlist past its cap, in any mode.
+func TestWaitlistWaiterCapIsHardCeilingInEveryMode(t *testing.T) {
+	for _, mode := range allSnakeModes {
+		t.Run(string(mode), func(t *testing.T) {
+			wl := waitlist[*TestConn]{}
+			wl.init("ConnPool", newMutableTestPoolConfig(mode))
+			var rejected atomic.Int32
+			wl.onWaiterCapReached = func() { rejected.Add(1) }
+
+			const (
+				maxWaiters = 4
+				arrivals   = 64
+			)
+			var maxSeen atomic.Int64
+			stop := make(chan struct{})
+			sampled := make(chan struct{})
+			stopSampling := sync.OnceFunc(func() {
+				close(stop)
+				<-sampled
+			})
+			defer stopSampling()
+			go func() {
+				defer close(sampled)
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					wl.mu.Lock()
+					n := int64(wl.numWaiting())
+					wl.mu.Unlock()
+					if n > maxSeen.Load() {
+						maxSeen.Store(n)
+					}
+				}
+			}()
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			errs := waitlistWaiters(&wl, ctx, make(chan struct{}), arrivals, maxWaiters, false)
+			for range arrivals - maxWaiters {
+				assert.ErrorIs(t, receiveErr(t, errs), ErrPoolWaiterCapReached)
+			}
+			require.Eventually(t, func() bool {
+				return wl.numWaiting() == maxWaiters
+			}, 5*time.Second, time.Millisecond)
+			stopSampling()
+
+			assert.LessOrEqual(t, maxSeen.Load(), int64(maxWaiters))
+			assert.Equal(t, int32(arrivals-maxWaiters), rejected.Load())
+			assert.Zero(t, wl.snake.ShedCount())
+
+			cancel()
+			for range maxWaiters {
+				assert.ErrorIs(t, receiveErr(t, errs), context.Canceled)
+			}
+		})
+	}
+}
+
+// At the cap in enabled mode an arrival does not outrank any queued waiter, so
+// it is rejected and the queue is left alone. Undroppable waiters (moved in
+// from the legacy list) count toward the cap and are never displaced.
+func TestWaitlistWaiterCapEnabledRejectsArrivalAndKeepsQueue(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		initialMode loadshed.Mode
+	}{
+		{name: "droppable waiters", initialMode: loadshed.ModeEnabled},
+		{name: "undroppable waiters", initialMode: loadshed.ModeOff},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			config := newMutableTestPoolConfig(tt.initialMode)
+			wl := waitlist[*TestConn]{}
+			wl.init("ConnPool", config)
+			var rejected atomic.Int32
+			wl.onWaiterCapReached = func() { rejected.Add(1) }
+
+			const maxWaiters = 3
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			errs := waitlistWaiters(&wl, ctx, make(chan struct{}), maxWaiters, maxWaiters, false)
+			require.Eventually(t, func() bool {
+				return wl.numWaiting() == maxWaiters
+			}, 5*time.Second, time.Millisecond)
+
+			config.setMode(loadshed.ModeEnabled)
+			// Apply the mode change; legacy waiters move into Snake as undroppable.
+			wl.maybeStarvingCount()
+			require.Equal(t, maxWaiters, wl.snake.Len())
+			assert.ErrorIs(t, arriveAtCap(t, &wl, ctx, maxWaiters), ErrPoolWaiterCapReached)
+			assert.Equal(t, int32(1), rejected.Load())
+			assert.Equal(t, maxWaiters, wl.snake.Len(), "queued waiters must stay in Snake")
+			assert.Zero(t, wl.snake.ShedCount())
+
+			cancel()
+			for range maxWaiters {
+				assert.ErrorIs(t, receiveErr(t, errs), context.Canceled)
+			}
+		})
+	}
+}
+
+// Dry-run never rejects, but counts each arrival that the cap would have
+// rejected, in every mode.
+func TestWaitlistWaiterCapDryRunCountsInEveryMode(t *testing.T) {
+	for _, mode := range allSnakeModes {
+		t.Run(string(mode), func(t *testing.T) {
+			wl := waitlist[*TestConn]{}
+			wl.init("ConnPool", newMutableTestPoolConfig(mode))
+			var rejected atomic.Int32
+			wl.onWaiterCapReached = func() { rejected.Add(1) }
+
+			const (
+				maxWaiters = 2
+				arrivals   = 5
+			)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var results []chan error
+			for i := 1; i <= arrivals; i++ {
+				results = append(results, waitlistWaiters(&wl, ctx, make(chan struct{}), 1, maxWaiters, true))
+				require.Eventually(t, func() bool {
+					return wl.numWaiting() == i
+				}, 5*time.Second, time.Millisecond)
+			}
+			assert.Equal(t, int32(arrivals-maxWaiters), rejected.Load())
+			assert.Zero(t, wl.snake.ShedCount())
+
+			cancel()
+			for _, errs := range results {
+				assert.ErrorIs(t, receiveErr(t, errs), context.Canceled)
+			}
+		})
+	}
+}
+
+// Changing mode keeps the cap in force, including on the queue of waiters
+// that moved between the legacy list and Snake.
+func TestWaitlistWaiterCapAcrossModeChanges(t *testing.T) {
+	config := newMutableTestPoolConfig(loadshed.ModeOff)
+	wl := waitlist[*TestConn]{}
+	wl.init("ConnPool", config)
+	var rejected atomic.Int32
+	wl.onWaiterCapReached = func() { rejected.Add(1) }
+
+	const maxWaiters = 1
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	errs := waitlistWaiters(&wl, ctx, make(chan struct{}), 1, maxWaiters, false)
 	require.Eventually(t, func() bool {
-		return wl.numWaiting() == waiters
-	}, time.Second, 5*time.Millisecond)
+		return wl.numWaiting() == maxWaiters
+	}, 5*time.Second, time.Millisecond)
+
+	for i, mode := range []loadshed.Mode{loadshed.ModeEnabled, loadshed.ModeShadow, loadshed.ModeEnabled, loadshed.ModeOff} {
+		config.setMode(mode)
+		assert.ErrorIs(t, arriveAtCap(t, &wl, ctx, maxWaiters), ErrPoolWaiterCapReached, "mode %s", mode)
+		assert.Equal(t, int32(i+1), rejected.Load(), "mode %s", mode)
+		assert.Equal(t, maxWaiters, wl.numWaiting(), "mode %s", mode)
+	}
 
 	cancel()
-	for range waiters {
-		assert.NotErrorIs(t, <-errs, ErrPoolWaiterCapReached)
+	assert.ErrorIs(t, receiveErr(t, errs), context.Canceled)
+}
+
+// The lock-free early rejection stays in place in every mode: an arrival at
+// the cap is rejected without waiting for the waitlist mutex.
+func TestWaitlistWaiterCapRejectsWithoutLock(t *testing.T) {
+	for _, mode := range allSnakeModes {
+		t.Run(string(mode), func(t *testing.T) {
+			wl := waitlist[*TestConn]{}
+			wl.init("ConnPool", newMutableTestPoolConfig(mode))
+
+			const maxWaiters = 2
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			errs := waitlistWaiters(&wl, ctx, make(chan struct{}), maxWaiters, maxWaiters, false)
+			require.Eventually(t, func() bool {
+				return wl.numWaiting() == maxWaiters
+			}, 5*time.Second, time.Millisecond)
+
+			wl.mu.Lock()
+			result := make(chan error, 1)
+			go func() {
+				_, err := wl.waitForConn(ctx, nil, make(chan struct{}), maxWaiters, false)
+				result <- err
+			}()
+			select {
+			case err := <-result:
+				assert.ErrorIs(t, err, ErrPoolWaiterCapReached)
+			case <-time.After(5 * time.Second):
+				assert.Fail(t, "arrival at the cap waited for the waitlist mutex")
+			}
+			wl.mu.Unlock()
+
+			cancel()
+			for range maxWaiters {
+				assert.ErrorIs(t, receiveErr(t, errs), context.Canceled)
+			}
+		})
 	}
 }
 
