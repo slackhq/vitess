@@ -357,6 +357,36 @@ func TestLoadshedConfigDefaultsOff(t *testing.T) {
 	assert.Equal(t, sqlparser.MaxPriorityValue, cfg.LoadshedOlapReadDefaultPriority)
 }
 
+func TestLoadshedOlapReadDefaultsFitStreams(t *testing.T) {
+	cfg := NewDefaultConfig()
+
+	// Streams hold their connections for seconds, so the OLAP pool tolerates
+	// waits of up to a second and sheds after a second of waits above that.
+	olap := cfg.LoadshedOlapRead.CoDelConfig()
+	assert.Equal(t, time.Second, cfg.LoadshedOlapRead.TargetValue())
+	assert.Equal(t, time.Duration(0), cfg.LoadshedOlapRead.InitialTargetValue())
+	assert.Equal(t, 1.0, cfg.LoadshedOlapRead.IntervalRatioValue())
+	assert.Equal(t, time.Second.Nanoseconds(), olap.TargetNs())
+	assert.Equal(t, time.Second.Nanoseconds(), olap.InitialTargetNs())
+	assert.Equal(t, time.Second.Nanoseconds(), olap.IntervalNs())
+	assert.Equal(t, time.Second.Nanoseconds(), olap.InitialIntervalNs())
+	require.NoError(t, cfg.verifyLoadshedConfig())
+
+	// The OLTP-read and tx pools keep their own defaults.
+	for _, tc := range []struct {
+		name   string
+		config *LoadshedConfig
+		target time.Duration
+	}{
+		{name: "oltp-read", config: &cfg.LoadshedOltpRead, target: 5 * time.Millisecond},
+		{name: "tx", config: &cfg.LoadshedTx, target: 20 * time.Millisecond},
+	} {
+		assert.Equal(t, tc.target, tc.config.TargetValue(), tc.name)
+		assert.Equal(t, 20.0, tc.config.IntervalRatioValue(), tc.name)
+		assert.Equal(t, (20 * tc.target).Nanoseconds(), tc.config.CoDelConfig().IntervalNs(), tc.name)
+	}
+}
+
 func TestLoadshedZeroValueConfigDefaultsOff(t *testing.T) {
 	cfg := &TabletConfig{}
 	cfg.InitLoadshedConfig()
