@@ -607,6 +607,8 @@ func (tsv *TabletServer) begin(
 	return
 }
 
+// getPriorityFromOptions returns the priority used by the tx throttler. Load
+// shedding uses its own per-pool defaults.
 func (tsv *TabletServer) getPriorityFromOptions(options *querypb.ExecuteOptions) int {
 	return priorityFromOptions(options, tsv.config.TxThrottlerDefaultPriority)
 }

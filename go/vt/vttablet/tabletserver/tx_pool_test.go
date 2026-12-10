@@ -316,6 +316,131 @@ func TestTxPoolWaitTimeoutError(t *testing.T) {
 	require.True(t, conn.TxProperties().LogToFile)
 }
 
+func TestTxPoolUnlabeledBeginUsesLoadshedTxDefaultPriority(t *testing.T) {
+	env := newEnv("TxPoolUnlabeledBeginUsesLoadshedTxDefaultPriority")
+	// Exempting unlabeled transactions from the tx throttler must not make
+	// them undroppable.
+	env.Config().TxThrottlerDefaultPriority = 0
+	require.Equal(t, 100, env.Config().LoadshedTxDefaultPriority)
+	waiters := queueUnlabeledBeginAheadOfDroppableBegins(t, env)
+
+	// Snake sheds the highest priority number first, so the unlabeled Begin
+	// at priority 100 is shed ahead of the priority-99 Begins.
+	deadline := time.After(5 * time.Second)
+	for {
+		var result txBeginResult
+		select {
+		case result = <-waiters.results:
+			waiters.pending--
+		case <-deadline:
+			t.Fatal("the unlabeled Begin was not shed")
+		}
+		require.ErrorIs(t, result.err, errDMLLoadShed)
+		if result.unlabeled {
+			break
+		}
+	}
+	waiters.drain(t)
+}
+
+func TestTxPoolUnlabeledBeginUndroppableWithZeroLoadshedTxDefault(t *testing.T) {
+	env := newEnv("TxPoolUnlabeledBeginUndroppableWithZeroLoadshedTxDefault")
+	// The tx throttler default would make the unlabeled Begin droppable;
+	// Snake must use --loadshed-tx-default-priority instead.
+	require.Equal(t, 100, env.Config().TxThrottlerDefaultPriority)
+	env.Config().LoadshedTxDefaultPriority = 0
+	waiters := queueUnlabeledBeginAheadOfDroppableBegins(t, env)
+
+	select {
+	case result := <-waiters.results:
+		waiters.pending--
+		require.False(t, result.unlabeled, "the unlabeled Begin finished while the pool was saturated: %v", result.err)
+		require.ErrorIs(t, result.err, errDMLLoadShed)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no priority-99 Begin was shed")
+	}
+
+	for _, result := range waiters.drain(t) {
+		if result.unlabeled {
+			require.NoError(t, result.err)
+		}
+	}
+}
+
+type txBeginResult struct {
+	unlabeled bool
+	err       error
+}
+
+type txBeginWaiters struct {
+	held    *StatefulConnection
+	results chan txBeginResult
+	pending int
+}
+
+// queueUnlabeledBeginAheadOfDroppableBegins holds the only connection of a
+// transaction pool with load shedding enabled, queues a Begin without a
+// priority, and then queues enough priority-99 Begins behind it for Snake to
+// start shedding.
+func queueUnlabeledBeginAheadOfDroppableBegins(t *testing.T, env tabletenv.Env) *txBeginWaiters {
+	t.Helper()
+	const droppableBegins = 6
+
+	env.Config().TxPool.Size = 1
+	require.NoError(t, env.Config().LoadshedTx.SetMode("enabled"))
+	env.Config().LoadshedTx.SetTarget(5 * time.Millisecond)
+	env.Config().LoadshedTx.SetInitialTarget(5 * time.Millisecond)
+	env.Config().LoadshedTx.SetIntervalRatio(1)
+
+	_, txPool, _, closer := setupWithEnv(t, env)
+	t.Cleanup(closer)
+
+	held, _, _, err := txPool.Begin(t.Context(), &querypb.ExecuteOptions{Priority: "0"}, false, 0, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { held.Release(tx.ConnRelease) })
+
+	waiters := &txBeginWaiters{
+		held:    held,
+		results: make(chan txBeginResult, 1+droppableBegins),
+	}
+	begin := func(unlabeled bool, options *querypb.ExecuteOptions) {
+		waiters.pending++
+		go func() {
+			conn, _, _, err := txPool.Begin(t.Context(), options, false, 0, nil)
+			if conn != nil {
+				conn.Release(tx.ConnRelease)
+			}
+			waiters.results <- txBeginResult{unlabeled: unlabeled, err: err}
+		}()
+	}
+
+	begin(true, &querypb.ExecuteOptions{})
+	require.Eventually(t, func() bool {
+		return txPool.scp.conns.WaitersQueued() == 1
+	}, time.Second, time.Millisecond)
+	for range droppableBegins {
+		begin(false, &querypb.ExecuteOptions{Priority: "99"})
+	}
+	return waiters
+}
+
+// drain releases the held connection and returns the results of the Begins
+// that have not been received yet.
+func (w *txBeginWaiters) drain(t *testing.T) []txBeginResult {
+	t.Helper()
+	w.held.Release(tx.ConnRelease)
+	results := make([]txBeginResult, 0, w.pending)
+	for ; w.pending > 0; w.pending-- {
+		select {
+		case result := <-w.results:
+			results = append(results, result)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%d queued Begins did not finish", w.pending)
+		}
+	}
+	return results
+}
+
 func TestTxPoolLoadShedPropagation(t *testing.T) {
 	env := newEnv("TxPoolLoadShedPropagation")
 	env.Config().TxPool.Size = 1

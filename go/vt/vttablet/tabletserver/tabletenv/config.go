@@ -232,6 +232,7 @@ func registerTabletEnvFlags(fs *pflag.FlagSet) {
 	registerLoadshedFlags(fs, "oltp-read", &currentConfig.LoadshedOltpRead, defaultConfig.LoadshedOltpRead)
 	fs.IntVar(&currentConfig.LoadshedOltpReadDefaultPriority, "loadshed-oltp-read-default-priority", defaultConfig.LoadshedOltpReadDefaultPriority, "Default priority assigned to OLTP reads that lack priority information.")
 	registerLoadshedFlags(fs, "tx", &currentConfig.LoadshedTx, defaultConfig.LoadshedTx)
+	fs.IntVar(&currentConfig.LoadshedTxDefaultPriority, "loadshed-tx-default-priority", defaultConfig.LoadshedTxDefaultPriority, "Default priority assigned to transactions and reserved connections that lack priority information. Independent of --tx-throttler-default-priority.")
 }
 
 func registerLoadshedFlags(fs *pflag.FlagSet, pool string, cfg *LoadshedConfig, defaultCfg LoadshedConfig) {
@@ -418,6 +419,7 @@ type TabletConfig struct {
 	LoadshedOltpRead                LoadshedConfig `json:"-"`
 	LoadshedOltpReadDefaultPriority int            `json:"-"`
 	LoadshedTx                      LoadshedConfig `json:"-"`
+	LoadshedTxDefaultPriority       int            `json:"-"`
 }
 
 type (
@@ -1202,6 +1204,9 @@ func (c *TabletConfig) Verify() error {
 	if v := c.LoadshedOltpReadDefaultPriority; !loadshed.IsValidPriority(v) {
 		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--loadshed-oltp-read-default-priority must be >= 0 and <= 100 (specified value: %d)", v)
 	}
+	if v := c.LoadshedTxDefaultPriority; !loadshed.IsValidPriority(v) {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--loadshed-tx-default-priority must be >= 0 and <= 100 (specified value: %d)", v)
+	}
 	if err := c.verifyLoadshedConfig(); err != nil {
 		return err
 	}
@@ -1445,6 +1450,7 @@ var defaultConfig = TabletConfig{
 	LoadshedOltpRead:                defaultLoadshedConfig(5 * time.Millisecond),
 	LoadshedOltpReadDefaultPriority: sqlparser.MaxPriorityValue,
 	LoadshedTx:                      defaultLoadshedConfig(20 * time.Millisecond),
+	LoadshedTxDefaultPriority:       sqlparser.MaxPriorityValue,
 }
 
 func defaultLoadshedConfig(target time.Duration) LoadshedConfig {
