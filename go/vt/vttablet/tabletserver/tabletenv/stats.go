@@ -22,6 +22,7 @@ import (
 	"vitess.io/vitess/go/stats"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/servenv"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/loadshed"
 )
 
 // Stats contains tracked by various parts of TabletServer.
@@ -50,6 +51,7 @@ type Stats struct {
 	QueryTimingsByTabletType *servenv.TimingsWrapper // Query timings split by current tablet type
 
 	ConsolidatorWaiterCapRejectCount *stats.Counter
+	WaiterMemoryBudget               loadshed.WaiterMemoryBudget
 
 	// Atomic Transactions
 	Unresolved         *stats.GaugesWithSingleLabel
@@ -110,6 +112,8 @@ func NewStats(exporter *servenv.Exporter) *Stats {
 		CommitPreparedFail: exporter.NewCountersWithSingleLabel("CommitPreparedFail", "failed prepared transactions commit", "FailureType"),
 		RedoPreparedFail:   exporter.NewCountersWithSingleLabel("RedoPreparedFail", "failed prepared transactions on redo", "FailureType"),
 	}
+	exporter.NewGaugeFunc("SnakeWaiterMemoryBytes", "Estimated memory charged by connection pool waiters, including when Snake is off or shadowing", stats.WaiterMemoryBudget.Bytes)
+	exporter.NewCounterFunc("SnakeWaiterMemoryRejections", "Connection pool waits rejected by the Snake waiter memory budget", stats.WaiterMemoryBudget.Rejections)
 	stats.QPSRates = exporter.NewRates("QPS", stats.QueryTimings, 15*60/5, 5*time.Second)
 	return stats
 }

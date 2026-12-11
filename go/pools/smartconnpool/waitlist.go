@@ -18,6 +18,7 @@ package smartconnpool
 
 import (
 	"context"
+	"math"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -64,9 +65,13 @@ type waitlistQueues[C Connection] struct {
 	waiterCapOn   atomic.Bool
 }
 
+const waiterBaseBytes int64 = 16 << 10
+
 type waitlist[C Connection] struct {
-	nodes sync.Pool
-	mu    sync.Mutex
+	nodes        sync.Pool
+	mu           sync.Mutex
+	memoryBudget *loadshed.WaiterMemoryBudget
+	memoryLimit  int64
 
 	*waitlistQueues[C]
 
@@ -74,6 +79,9 @@ type waitlist[C Connection] struct {
 	onWait func()
 	// onWaiterCapReached is called when the waitlist has reached its maximum capacity.
 	onWaiterCapReached func()
+
+	// onMemoryRejected counts budget rejections for this pool.
+	onMemoryRejected func()
 }
 
 // waitForConn blocks until a connection with the given Setting is returned by another client,
@@ -84,12 +92,6 @@ type waitlist[C Connection] struct {
 // also return a `nil` connection even if our context has expired, if the pool has
 // forced an expiration of all waiters in the waitlist.
 func (wl *waitlist[C]) waitForConn(ctx context.Context, setting *Setting, closeChan <-chan struct{}, maxWaiters uint, dryRun bool) (*Pooled[C], error) {
-	elem := wl.nodes.Get().(*list.Element[waiter[C]])
-	defer wl.nodes.Put(elem)
-
-	elem.Value = waiter[C]{conn: elem.Value.conn, setting: setting}
-	var request *loadshed.Request[*list.Element[waiter[C]]]
-
 	// Fast path: reject early using an atomic read of the list length to avoid
 	// contending on the mutex under high query rates. This is racy — the count
 	// can change between this check and the lock acquisition — so we re-check
@@ -108,6 +110,22 @@ func (wl *waitlist[C]) waitForConn(ctx context.Context, setting *Setting, closeC
 			}
 			return nil, ErrPoolWaiterCapReached
 		}
+	}
+
+	budget := wl.memoryBudget
+	reservedForSnake := false
+	if budget != nil {
+		bytes := waiterBaseBytes + min(loadshed.WaiterPayloadBytes(ctx), math.MaxInt64-waiterBaseBytes)
+		reservedForSnake = wl.desiredMode() == loadshed.ModeEnabled
+		if reservedForSnake {
+			if !budget.TryReserve(bytes, wl.memoryLimit) {
+				wl.rejectMemoryWaiter()
+				return nil, ErrPoolWaiterMemoryExhausted
+			}
+		} else {
+			budget.Track(bytes)
+		}
+		defer budget.Release(bytes)
 	}
 
 	// If we reach this point, we are waiting, at the very least on the mutex, likely
@@ -131,6 +149,17 @@ func (wl *waitlist[C]) waitForConn(ctx context.Context, setting *Setting, closeC
 			return nil, ErrPoolWaiterCapReached
 		}
 	}
+	if budget != nil && !reservedForSnake && wl.activeMode == loadshed.ModeEnabled && budget.Bytes() > wl.memoryLimit {
+		wl.mu.Unlock()
+		wl.reject(dropped)
+		wl.rejectMemoryWaiter()
+		return nil, ErrPoolWaiterMemoryExhausted
+	}
+
+	elem := wl.nodes.Get().(*list.Element[waiter[C]])
+	defer wl.nodes.Put(elem)
+	elem.Value = waiter[C]{conn: elem.Value.conn, setting: setting}
+	var request *loadshed.Request[*list.Element[waiter[C]]]
 	if wl.activeMode == loadshed.ModeOff {
 		wl.list.PushBackValue(elem)
 	} else {
@@ -185,6 +214,13 @@ func (wl *waitlist[C]) waitForConn(ctx context.Context, setting *Setting, closeC
 
 	case conn := <-elem.Value.conn:
 		return conn, elem.Value.err
+	}
+}
+
+func (wl *waitlist[C]) rejectMemoryWaiter() {
+	wl.memoryBudget.Reject()
+	if wl.onMemoryRejected != nil {
+		wl.onMemoryRejected()
 	}
 }
 

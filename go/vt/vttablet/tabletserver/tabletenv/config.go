@@ -228,6 +228,7 @@ func registerTabletEnvFlags(fs *pflag.FlagSet) {
 
 	fs.BoolVar(&currentConfig.Unmanaged, "unmanaged", false, "Indicates an unmanaged tablet, i.e. using an external mysql-compatible database")
 
+	fs.Int64Var(&currentConfig.LoadshedWaiterMemoryBytes, "loadshed-waiter-memory-bytes", 0, "Tablet-wide estimated memory budget for Snake pool waiters, in bytes. 0 uses the 128 MiB default.")
 	registerLoadshedFlags(fs, "oltp-read", &currentConfig.LoadshedOltpRead, defaultConfig.LoadshedOltpRead)
 	registerLoadshedFlags(fs, "tx", &currentConfig.LoadshedTx, defaultConfig.LoadshedTx)
 }
@@ -413,8 +414,9 @@ type TabletConfig struct {
 
 	EnablePerWorkloadTableMetrics bool `json:"-"`
 
-	LoadshedOltpRead LoadshedConfig `json:"-"`
-	LoadshedTx       LoadshedConfig `json:"-"`
+	LoadshedWaiterMemoryBytes int64          `json:"-"`
+	LoadshedOltpRead          LoadshedConfig `json:"-"`
+	LoadshedTx                LoadshedConfig `json:"-"`
 }
 
 type (
@@ -473,6 +475,14 @@ func (m LoadshedMode) String() string {
 
 func (m LoadshedMode) Type() string {
 	return "loadshed-mode"
+}
+
+// WaiterMemoryLimitBytes returns the effective tablet-wide Snake waiter budget.
+func (c *TabletConfig) WaiterMemoryLimitBytes() int64 {
+	if c.LoadshedWaiterMemoryBytes > 0 {
+		return c.LoadshedWaiterMemoryBytes
+	}
+	return 128 << 20
 }
 
 func (c *TabletConfig) LoadshedConfig(poolName string) *LoadshedConfig {
@@ -1145,6 +1155,9 @@ func (c *TabletConfig) TxTimeoutForWorkload(workload querypb.ExecuteOptions_Work
 
 // Verify checks for contradicting flags.
 func (c *TabletConfig) Verify() error {
+	if c.LoadshedWaiterMemoryBytes < 0 {
+		return fmt.Errorf("--loadshed-waiter-memory-bytes must be nonnegative (specified value: %d)", c.LoadshedWaiterMemoryBytes)
+	}
 	if err := c.verifyUnmanagedTabletConfig(); err != nil {
 		return err
 	}

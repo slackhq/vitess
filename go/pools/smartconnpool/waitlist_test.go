@@ -100,6 +100,90 @@ func enqueueSnakeWaiter(wl *waitlist[*TestConn], value waiter[*TestConn]) *list.
 	return elem
 }
 
+func TestWaitlistMemoryBudgetAcrossPoolsAndModeChange(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	cfg := newMutableTestPoolConfig(loadshed.ModeOff)
+	budget := &loadshed.WaiterMemoryBudget{}
+	first := waitlist[*TestConn]{memoryBudget: budget, memoryLimit: 3 * waiterBaseBytes}
+	second := waitlist[*TestConn]{memoryBudget: budget, memoryLimit: 3 * waiterBaseBytes}
+	first.init("", cfg)
+	second.init("", cfg)
+
+	firstDone := make(chan error, 1)
+	firstCtx, cancelFirst := context.WithCancel(loadshed.WithWaiterPayloadBytes(ctx, 2*waiterBaseBytes))
+	defer cancelFirst()
+	go func() {
+		_, err := first.waitForConn(firstCtx, nil, nil, 10, false)
+		firstDone <- err
+	}()
+	require.Eventually(t, func() bool { return first.numWaiting() == 1 }, time.Second, time.Millisecond)
+
+	cfg.setMode(loadshed.ModeEnabled)
+	second.mu.Lock()
+	rejected := make(chan error, 1)
+	go func() {
+		_, err := second.waitForConn(ctx, nil, nil, 10, false)
+		rejected <- err
+	}()
+	var rejectErr error
+	select {
+	case rejectErr = <-rejected:
+	case <-ctx.Done():
+		rejectErr = ctx.Err()
+	}
+	second.mu.Unlock()
+	require.ErrorIs(t, rejectErr, ErrPoolWaiterMemoryExhausted)
+	assert.Zero(t, second.numWaiting())
+	assert.Equal(t, int64(3*waiterBaseBytes), budget.Bytes())
+	assert.Equal(t, int64(1), budget.Rejections())
+
+	cancelFirst()
+	require.ErrorIs(t, <-firstDone, context.Canceled)
+	assert.Zero(t, budget.Bytes())
+
+	closePool := make(chan struct{})
+	secondDone := make(chan error, 1)
+	go func() {
+		_, err := second.waitForConn(ctx, nil, closePool, 10, false)
+		secondDone <- err
+	}()
+	require.Eventually(t, func() bool { return second.numWaiting() == 1 }, time.Second, time.Millisecond)
+	close(closePool)
+	require.ErrorIs(t, <-secondDone, ErrConnPoolClosed)
+	assert.Zero(t, budget.Bytes())
+}
+
+func TestWaitlistMemoryBudgetRejectsModeFlipBeforeEnqueue(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cfg := newMutableTestPoolConfig(loadshed.ModeOff)
+	budget := &loadshed.WaiterMemoryBudget{}
+	wl := waitlist[*TestConn]{memoryBudget: budget, memoryLimit: waiterBaseBytes}
+	wl.init("", cfg)
+	var poolRejections atomic.Int64
+	wl.onMemoryRejected = func() { poolRejections.Add(1) }
+
+	// Stop the request between recording its off-mode charge and enqueuing.
+	wl.mu.Lock()
+	done := make(chan error, 1)
+	go func() {
+		_, err := wl.waitForConn(loadshed.WithWaiterPayloadBytes(ctx, waiterBaseBytes), nil, nil, 10, false)
+		done <- err
+	}()
+	charged := assert.Eventually(t, func() bool { return budget.Bytes() == 2*waiterBaseBytes }, time.Second, time.Millisecond)
+	cfg.setMode(loadshed.ModeEnabled)
+	wl.mu.Unlock()
+	if !charged {
+		return
+	}
+	require.ErrorIs(t, <-done, ErrPoolWaiterMemoryExhausted)
+	assert.Zero(t, wl.numWaiting())
+	assert.Zero(t, budget.Bytes())
+	assert.EqualValues(t, 1, budget.Rejections())
+	assert.EqualValues(t, 1, poolRejections.Load())
+}
+
 func TestWaitlistPoolCloseWithMultipleWaiters(t *testing.T) {
 	wait := waitlist[*TestConn]{}
 	wait.init("", nil)

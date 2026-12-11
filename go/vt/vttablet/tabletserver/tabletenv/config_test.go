@@ -482,13 +482,32 @@ func TestLoadshedConfigConcurrentIntervals(t *testing.T) {
 	}
 }
 
-func TestLoadshedFlagsAreIndependentPerPool(t *testing.T) {
+func loadshedTestFlags(t *testing.T) *pflag.FlagSet {
+	t.Helper()
 	original := currentConfig
 	t.Cleanup(func() { currentConfig = original })
 
 	currentConfig = *NewDefaultConfig()
-	fs := pflag.NewFlagSet("TestLoadshedFlags", pflag.ContinueOnError)
+	fs := pflag.NewFlagSet(t.Name(), pflag.ContinueOnError)
 	registerTabletEnvFlags(fs)
+	return fs
+}
+
+func TestLoadshedWaiterMemoryLimit(t *testing.T) {
+	fs := loadshedTestFlags(t)
+	assert.EqualValues(t, 128<<20, currentConfig.WaiterMemoryLimitBytes())
+	require.NoError(t, currentConfig.Verify())
+
+	require.NoError(t, fs.Set("loadshed-waiter-memory-bytes", "65536"))
+	assert.EqualValues(t, 64<<10, currentConfig.WaiterMemoryLimitBytes())
+	require.NoError(t, currentConfig.Verify())
+
+	require.NoError(t, fs.Set("loadshed-waiter-memory-bytes", "-1"))
+	assert.ErrorContains(t, currentConfig.Verify(), "--loadshed-waiter-memory-bytes must be nonnegative")
+}
+
+func TestLoadshedFlagsAreIndependentPerPool(t *testing.T) {
+	fs := loadshedTestFlags(t)
 
 	require.NoError(t, fs.Set("loadshed-oltp-read-mode", "enabled-replicas"))
 	require.NoError(t, fs.Set("loadshed-oltp-read-target", "7ms"))
