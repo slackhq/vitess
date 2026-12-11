@@ -315,7 +315,17 @@ func (q *CoDelQueue[T]) lockedRunTimerLimited(dropFn func() bool, maxDrops int) 
 
 	// Paced work: only advance the drop/ease control law and re-arm when a drop
 	// is actually due. dropNextNs==0 means no episode is armed and none is due.
-	if q.dropNextNs == 0 || now < q.dropNextNs {
+	if q.dropNextNs == 0 {
+		return
+	}
+	if now < q.dropNextNs {
+		// The timer fired before the drop deadline, which can move later after
+		// the timer was armed (an enqueue re-seeds it). Re-arm for the current
+		// deadline without touching the health state, so a stalled pool still
+		// sheds without another Get or Put.
+		if q.droppableLen > 0 || q.count > 1 {
+			q.lockedScheduleDropTimer()
+		}
 		return
 	}
 
@@ -429,6 +439,10 @@ func (q *CoDelQueue[T]) lockedArmDropTimer() {
 	// Mark the episode active for this armed interval; the next timer fire
 	// re-evaluates health.
 	q.dropping = q.droppableLen > 0
+	q.lockedScheduleDropTimer()
+}
+
+func (q *CoDelQueue[T]) lockedScheduleDropTimer() {
 	delay := max(q.dropNextNs-q.nowNs(), q.cfg.MinDropDelayNs())
 	q.scheduleDropTimer(delay)
 }
