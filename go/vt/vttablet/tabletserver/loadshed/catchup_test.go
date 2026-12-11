@@ -63,11 +63,11 @@ func TestCoDelEnqueueAfterLongIdleIsConstantWork(t *testing.T) {
 		clock := newTestClock()
 		q, _ := newTestQueue(countingCoDelConfig(&steps), clock)
 
-		r0 := testEnqueue(q, true)
+		r0 := testEnqueue(q, 1)
 		clock.now = 40 * ms
 		q.lockedDequeue(r0)
 		clock.now = 60 * ms
-		r1 := testEnqueue(q, true) // re-seeds dropNextNs to 160ms
+		r1 := testEnqueue(q, 1) // re-seeds dropNextNs to 160ms
 		clock.now = 70 * ms
 		q.lockedDequeue(r1)
 		clock.now = 100 * ms
@@ -77,7 +77,7 @@ func TestCoDelEnqueueAfterLongIdleIsConstantWork(t *testing.T) {
 
 		clock.advance(idle.Nanoseconds())
 		steps = 0
-		testEnqueue(q, true)
+		testEnqueue(q, 1)
 		assert.LessOrEqual(t, steps, 4, "first enqueue after %v idle", idle)
 		assert.Equal(t, clock.now+100*ms, q.dropNextNs)
 	})
@@ -89,7 +89,7 @@ func TestCoDelEnqueueAfterLongIdleIsConstantWork(t *testing.T) {
 		q.dropNextNs = 160 * ms
 		clock.advance(idle.Nanoseconds())
 		steps = 0
-		testEnqueue(q, true)
+		testEnqueue(q, 1)
 		assert.LessOrEqual(t, steps, 4, "first enqueue after %v idle", idle)
 		assert.Equal(t, 1, q.count)
 		assert.Equal(t, clock.now+100*ms, q.dropNextNs)
@@ -106,7 +106,7 @@ func TestCoDelEnqueueAfterLongIdleIsConstantWork(t *testing.T) {
 		q.dropNextNs = 160 * ms
 		clock.advance(idle.Nanoseconds())
 		steps = 0
-		testEnqueue(q, true)
+		testEnqueue(q, 1)
 		assert.LessOrEqual(t, steps, count+4, "first enqueue after %v idle", idle)
 		assert.Equal(t, 1, q.count, "a long idle period fully relaxes the controller")
 		assert.Equal(t, clock.now+100*ms, q.dropNextNs)
