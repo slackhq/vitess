@@ -99,6 +99,11 @@ func NewPool(env tabletenv.Env, name string, cfg tabletenv.ConnPoolConfig) *Pool
 		PoolConfig:      loadshedPoolConfig{env: env},
 	}
 
+	if env.Config().LoadshedConfig(name) != nil {
+		config.WaiterMemoryBudget = &env.Stats().WaiterMemoryBudget
+		config.WaiterMemoryLimit = env.Config().WaiterMemoryLimitBytes()
+	}
+
 	if name != "" {
 		config.LogWait = func(start time.Time) {
 			env.Stats().WaitTimings.Record(name+"ResourceWaitTime", start)

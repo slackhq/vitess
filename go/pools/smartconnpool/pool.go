@@ -28,6 +28,7 @@ import (
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/servenv"
 	"vitess.io/vitess/go/vt/vterrors"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/loadshed"
 )
 
 var (
@@ -42,6 +43,8 @@ var (
 
 	// ErrPoolWaiterCapReached is returned when the waiter cap has been reached
 	ErrPoolWaiterCapReached = vterrors.New(vtrpcpb.Code_RESOURCE_EXHAUSTED, "connection pool waiter cap reached")
+
+	ErrPoolWaiterMemoryExhausted = vterrors.New(vtrpcpb.Code_RESOURCE_EXHAUSTED, "connection pool waiter memory budget exhausted")
 
 	// ErrPoolLoadShed is returned when the connection pool sheds a waiter.
 	ErrPoolLoadShed = vterrors.New(vtrpcpb.Code_RESOURCE_EXHAUSTED, "connection pool load shed")
@@ -102,16 +105,18 @@ type Connector[C Connection] func(ctx context.Context) (C, error)
 type RefreshCheck func() (bool, error)
 
 type Config[C Connection] struct {
-	Capacity        int64
-	MaxIdleCount    int64
-	IdleTimeout     time.Duration
-	MaxLifetime     time.Duration
-	RefreshInterval time.Duration
-	MaxWaiters      uint
-	WaiterCapDryRun bool
-	LogWait         func(time.Time)
-	PoolName        string
-	PoolConfig      PoolConfig
+	Capacity           int64
+	MaxIdleCount       int64
+	IdleTimeout        time.Duration
+	MaxLifetime        time.Duration
+	RefreshInterval    time.Duration
+	MaxWaiters         uint
+	WaiterCapDryRun    bool
+	LogWait            func(time.Time)
+	PoolName           string
+	PoolConfig         PoolConfig
+	WaiterMemoryBudget *loadshed.WaiterMemoryBudget
+	WaiterMemoryLimit  int64
 }
 
 // stackMask is the number of connection setting stacks minus one;
@@ -188,6 +193,8 @@ func NewPool[C Connection](config *Config[C]) *ConnPool[C] {
 	pool.config.logWait = config.LogWait
 	pool.config.maxWaiters.Store(uint32(config.MaxWaiters))
 	pool.config.waiterCapDryRun.Store(config.WaiterCapDryRun)
+	pool.wait.memoryBudget = config.WaiterMemoryBudget
+	pool.wait.memoryLimit = config.WaiterMemoryLimit
 	pool.wait.init(config.PoolName, config.PoolConfig)
 	pool.wait.onWait = func() {
 		pool.Metrics.waitCount.Add(1)
@@ -663,7 +670,7 @@ func (pool *ConnPool[C]) get(ctx context.Context) (*Pooled[C], error) {
 
 		conn, err = pool.wait.waitForConn(ctx, nil, *closeChan, uint(pool.config.maxWaiters.Load()), pool.config.waiterCapDryRun.Load())
 		if err != nil {
-			if errors.Is(err, ErrPoolWaiterCapReached) || errors.Is(err, ErrPoolLoadShed) {
+			if errors.Is(err, ErrPoolWaiterCapReached) || errors.Is(err, ErrPoolLoadShed) || errors.Is(err, ErrPoolWaiterMemoryExhausted) {
 				return nil, err
 			}
 			return nil, ErrTimeout
@@ -729,7 +736,7 @@ func (pool *ConnPool[C]) getWithSetting(ctx context.Context, setting *Setting) (
 
 		conn, err = pool.wait.waitForConn(ctx, setting, *closeChan, uint(pool.config.maxWaiters.Load()), pool.config.waiterCapDryRun.Load())
 		if err != nil {
-			if errors.Is(err, ErrPoolWaiterCapReached) || errors.Is(err, ErrPoolLoadShed) {
+			if errors.Is(err, ErrPoolWaiterCapReached) || errors.Is(err, ErrPoolLoadShed) || errors.Is(err, ErrPoolWaiterMemoryExhausted) {
 				return nil, err
 			}
 			return nil, ErrTimeout
