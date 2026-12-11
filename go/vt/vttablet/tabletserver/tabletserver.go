@@ -900,7 +900,9 @@ func (tsv *TabletServer) Execute(ctx context.Context, target *querypb.Target, sq
 }
 
 func (tsv *TabletServer) execute(ctx context.Context, target *querypb.Target, sql string, bindVariables map[string]*querypb.BindVariable, transactionID int64, reservedID int64, settings []string, options *querypb.ExecuteOptions) (result *sqltypes.Result, err error) {
-	ctx = withWaiterPayload(ctx, sql, bindVariables, settings, nil)
+	if transactionID == 0 && reservedID == 0 {
+		ctx = withWaiterPayload(ctx, sql, bindVariables, settings, nil)
+	}
 	allowOnShutdown := transactionID != 0
 	timeout := tsv.loadQueryTimeoutWithTxAndOptions(transactionID, options)
 	err = tsv.execRequest(

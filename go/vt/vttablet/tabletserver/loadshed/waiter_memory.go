@@ -36,10 +36,25 @@ func WithWaiterPayloadBytes(ctx context.Context, bytes int64) context.Context {
 	return context.WithValue(ctx, waiterPayloadBytesKey{}, max(bytes, 0))
 }
 
+// WithWaiterPayloadEstimate sets the estimate for the whole request, unless an
+// outer call has already set one. Only a pool wait evaluates it.
+func WithWaiterPayloadEstimate(ctx context.Context, estimate func() int64) context.Context {
+	if ctx.Value(waiterPayloadBytesKey{}) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, waiterPayloadBytesKey{}, estimate)
+}
+
 // WaiterPayloadBytes returns the estimated retained request payload from ctx.
 func WaiterPayloadBytes(ctx context.Context) int64 {
-	bytes, _ := ctx.Value(waiterPayloadBytesKey{}).(int64)
-	return bytes
+	switch value := ctx.Value(waiterPayloadBytesKey{}).(type) {
+	case int64:
+		return value
+	case func() int64:
+		return max(value(), 0)
+	default:
+		return 0
+	}
 }
 
 func (b *WaiterMemoryBudget) Bytes() int64      { return b.bytes.Load() }

@@ -24,10 +24,9 @@ import (
 )
 
 func withWaiterPayload(ctx context.Context, sql string, bindVariables map[string]*querypb.BindVariable, settings, postBeginQueries []string) context.Context {
-	if loadshed.WaiterPayloadBytes(ctx) != 0 {
-		return ctx
-	}
-	return loadshed.WithWaiterPayloadBytes(ctx, estimateWaiterPayloadBytes(sql, bindVariables, settings, postBeginQueries))
+	return loadshed.WithWaiterPayloadEstimate(ctx, func() int64 {
+		return estimateWaiterPayloadBytes(sql, bindVariables, settings, postBeginQueries)
+	})
 }
 
 func estimateWaiterPayloadBytes(sql string, bindVariables map[string]*querypb.BindVariable, settings, postBeginQueries []string) int64 {

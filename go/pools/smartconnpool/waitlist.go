@@ -79,6 +79,9 @@ type waitlist[C Connection] struct {
 	onWait func()
 	// onWaiterCapReached is called when the waitlist has reached its maximum capacity.
 	onWaiterCapReached func()
+
+	// onMemoryRejected counts budget rejections for this pool.
+	onMemoryRejected func()
 }
 
 // waitForConn blocks until a connection with the given Setting is returned by another client,
@@ -116,7 +119,7 @@ func (wl *waitlist[C]) waitForConn(ctx context.Context, setting *Setting, closeC
 		reservedForSnake = wl.desiredMode() == loadshed.ModeEnabled
 		if reservedForSnake {
 			if !budget.TryReserve(bytes, wl.memoryLimit) {
-				budget.Reject()
+				wl.rejectMemoryWaiter()
 				return nil, ErrPoolWaiterMemoryExhausted
 			}
 		} else {
@@ -149,7 +152,7 @@ func (wl *waitlist[C]) waitForConn(ctx context.Context, setting *Setting, closeC
 	if budget != nil && !reservedForSnake && wl.activeMode == loadshed.ModeEnabled && budget.Bytes() > wl.memoryLimit {
 		wl.mu.Unlock()
 		wl.reject(dropped)
-		budget.Reject()
+		wl.rejectMemoryWaiter()
 		return nil, ErrPoolWaiterMemoryExhausted
 	}
 
@@ -211,6 +214,13 @@ func (wl *waitlist[C]) waitForConn(ctx context.Context, setting *Setting, closeC
 
 	case conn := <-elem.Value.conn:
 		return conn, elem.Value.err
+	}
+}
+
+func (wl *waitlist[C]) rejectMemoryWaiter() {
+	wl.memoryBudget.Reject()
+	if wl.onMemoryRejected != nil {
+		wl.onMemoryRejected()
 	}
 }
 

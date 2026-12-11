@@ -154,6 +154,36 @@ func TestWaitlistMemoryBudgetAcrossPoolsAndModeChange(t *testing.T) {
 	assert.Zero(t, budget.Bytes())
 }
 
+func TestWaitlistMemoryBudgetRejectsModeFlipBeforeEnqueue(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cfg := newMutableTestPoolConfig(loadshed.ModeOff)
+	budget := &loadshed.WaiterMemoryBudget{}
+	wl := waitlist[*TestConn]{memoryBudget: budget, memoryLimit: waiterBaseBytes}
+	wl.init("", cfg)
+	var poolRejections atomic.Int64
+	wl.onMemoryRejected = func() { poolRejections.Add(1) }
+
+	// Stop the request between recording its off-mode charge and enqueuing.
+	wl.mu.Lock()
+	done := make(chan error, 1)
+	go func() {
+		_, err := wl.waitForConn(loadshed.WithWaiterPayloadBytes(ctx, waiterBaseBytes), nil, nil, 10, false)
+		done <- err
+	}()
+	charged := assert.Eventually(t, func() bool { return budget.Bytes() == 2*waiterBaseBytes }, time.Second, time.Millisecond)
+	cfg.setMode(loadshed.ModeEnabled)
+	wl.mu.Unlock()
+	if !charged {
+		return
+	}
+	require.ErrorIs(t, <-done, ErrPoolWaiterMemoryExhausted)
+	assert.Zero(t, wl.numWaiting())
+	assert.Zero(t, budget.Bytes())
+	assert.EqualValues(t, 1, budget.Rejections())
+	assert.EqualValues(t, 1, poolRejections.Load())
+}
+
 func TestWaitlistPoolCloseWithMultipleWaiters(t *testing.T) {
 	wait := waitlist[*TestConn]{}
 	wait.init("", nil)

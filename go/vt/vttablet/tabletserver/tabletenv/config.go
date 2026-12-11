@@ -414,7 +414,7 @@ type TabletConfig struct {
 
 	EnablePerWorkloadTableMetrics bool `json:"-"`
 
-	LoadshedWaiterMemoryBytes int64          `json:"loadshedWaiterMemoryBytes,omitempty"`
+	LoadshedWaiterMemoryBytes int64          `json:"-"`
 	LoadshedOltpRead          LoadshedConfig `json:"-"`
 	LoadshedTx                LoadshedConfig `json:"-"`
 }

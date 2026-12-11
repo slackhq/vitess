@@ -91,6 +91,72 @@ func TestLoadshedModeFollowsTabletType(t *testing.T) {
 	}
 }
 
+func TestNewPoolSharesWaiterMemoryBudget(t *testing.T) {
+	cfg := tabletenv.NewDefaultConfig()
+	cfg.LoadshedWaiterMemoryBytes = 64 << 10
+	cfg.OltpReadPool.Size = 1
+	cfg.OltpReadPool.Timeout = 0
+	cfg.TxPool.Size = 1
+	cfg.TxPool.Timeout = 0
+	require.NoError(t, cfg.LoadshedOltpRead.SetMode("enabled"))
+	require.NoError(t, cfg.LoadshedTx.SetMode("enabled"))
+	env := tabletenv.NewEnv(vtenv.NewTestEnv(), cfg, t.Name())
+
+	db := fakesqldb.New(t)
+	t.Cleanup(db.Close)
+	params := dbconfigs.New(db.ConnParams())
+	pools := []*Pool{
+		NewPool(env, "ConnPool", cfg.OltpReadPool),
+		NewPool(env, "TransactionPool", cfg.TxPool),
+		NewPool(env, "FoundRowsPool", cfg.TxPool),
+	}
+	for _, pool := range pools {
+		pool.Open(params, params, params)
+		t.Cleanup(pool.Close)
+		conn, err := pool.Get(t.Context(), nil)
+		require.NoError(t, err)
+		t.Cleanup(conn.Recycle)
+	}
+
+	ctx := loadshed.WithWaiterPayloadBytes(t.Context(), 40<<10)
+	waitCtx, cancel := context.WithCancel(ctx)
+	waitDone := make(chan error, 1)
+	go func() {
+		conn, err := pools[0].Get(waitCtx, nil)
+		if conn != nil {
+			conn.Recycle()
+		}
+		waitDone <- err
+		close(waitDone)
+	}()
+	defer func() {
+		cancel()
+		<-waitDone
+	}()
+	require.Eventually(t, func() bool {
+		return pools[0].WaitersQueued() == 1
+	}, time.Second, time.Millisecond)
+	budget := &env.Stats().WaiterMemoryBudget
+	assert.Positive(t, budget.Bytes())
+
+	for i, name := range []string{"TransactionPool", "FoundRowsPool"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(ctx, time.Second)
+			defer cancel()
+			conn, err := pools[i+1].Get(ctx, nil)
+			if conn != nil {
+				conn.Recycle()
+			}
+			assert.ErrorIs(t, err, smartconnpool.ErrPoolWaiterMemoryExhausted)
+		})
+	}
+	assert.EqualValues(t, 2, budget.Rejections())
+
+	cancel()
+	require.ErrorIs(t, <-waitDone, smartconnpool.ErrTimeout)
+	assert.Zero(t, budget.Bytes())
+}
+
 func TestConnPoolGet(t *testing.T) {
 	db := fakesqldb.New(t)
 	defer db.Close()
