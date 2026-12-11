@@ -61,6 +61,7 @@ import (
 	"vitess.io/vitess/go/vt/vttablet/onlineddl"
 	"vitess.io/vitess/go/vt/vttablet/queryservice"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/gc"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/loadshed"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/messager"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/planbuilder"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/repltracker"
@@ -606,8 +607,14 @@ func (tsv *TabletServer) begin(
 	return
 }
 
+// getPriorityFromOptions returns the priority used by the tx throttler. Load
+// shedding uses its own per-pool defaults.
 func (tsv *TabletServer) getPriorityFromOptions(options *querypb.ExecuteOptions) int {
-	priority := tsv.config.TxThrottlerDefaultPriority
+	return priorityFromOptions(options, tsv.config.TxThrottlerDefaultPriority)
+}
+
+func priorityFromOptions(options *querypb.ExecuteOptions, defaultPriority int) int {
+	priority := defaultPriority
 	if options == nil {
 		return priority
 	}
@@ -616,13 +623,10 @@ func (tsv *TabletServer) getPriorityFromOptions(options *querypb.ExecuteOptions)
 	}
 
 	optionsPriority, err := strconv.Atoi(options.Priority)
-	// This should never error out, as the value for Priority has been validated in the vtgate already.
-	// Still, handle it just to make sure.
-	if err != nil {
+	if err != nil || !loadshed.IsValidPriority(optionsPriority) {
 		log.Errorf(
-			"The value of the %s query directive could not be converted to integer, using the "+
-				"default value. Error was: %s",
-			sqlparser.DirectivePriority, priority, err)
+			"The value %q of the %s query directive is invalid, using the default value %d",
+			options.Priority, sqlparser.DirectivePriority, priority)
 
 		return priority
 	}

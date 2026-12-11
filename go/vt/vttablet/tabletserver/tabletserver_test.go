@@ -2943,3 +2943,117 @@ func addTabletServerSupportedQueries(db *fakesqldb.DB) {
 		}},
 	})
 }
+
+func TestPriorityFromOptions(t *testing.T) {
+	const defaultPriority = 100
+
+	tests := []struct {
+		name    string
+		options *querypb.ExecuteOptions
+		want    int
+	}{
+		{
+			name:    "nil options uses default",
+			options: nil,
+			want:    defaultPriority,
+		},
+		{
+			name:    "empty priority string uses default",
+			options: &querypb.ExecuteOptions{},
+			want:    defaultPriority,
+		},
+		{
+			name:    "valid priority is parsed",
+			options: &querypb.ExecuteOptions{Priority: "0"},
+			want:    0,
+		},
+		{
+			name:    "valid mid-range priority is parsed",
+			options: &querypb.ExecuteOptions{Priority: "30"},
+			want:    30,
+		},
+		{
+			name:    "non-numeric priority falls back to default",
+			options: &querypb.ExecuteOptions{Priority: "not-a-number"},
+			want:    defaultPriority,
+		},
+		{
+			name:    "negative priority falls back to default",
+			options: &querypb.ExecuteOptions{Priority: "-1"},
+			want:    defaultPriority,
+		},
+		{
+			name:    "priority above maximum falls back to default",
+			options: &querypb.ExecuteOptions{Priority: "101"},
+			want:    defaultPriority,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, priorityFromOptions(tt.options, defaultPriority))
+		})
+	}
+}
+
+type recordingTxThrottler struct {
+	mu         sync.Mutex
+	priorities []int
+}
+
+func (r *recordingTxThrottler) InitDBConfig(*querypb.Target) {}
+
+func (r *recordingTxThrottler) Open() error { return nil }
+
+func (r *recordingTxThrottler) Close() {}
+
+func (r *recordingTxThrottler) Throttle(priority int, _ string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.priorities = append(r.priorities, priority)
+	return false
+}
+
+func (r *recordingTxThrottler) takePriorities() []int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	priorities := r.priorities
+	r.priorities = nil
+	return priorities
+}
+
+func TestTxThrottlerDefaultPriorityIsIndependentOfLoadshed(t *testing.T) {
+	ctx := t.Context()
+	cfg := tabletenv.NewDefaultConfig()
+	cfg.TxThrottlerDefaultPriority = 37
+	cfg.LoadshedTxDefaultPriority = 63
+	db, tsv := setupTabletServerTestCustom(t, ctx, cfg, "", vtenv.NewTestEnv())
+	defer tsv.StopService()
+	defer db.Close()
+	db.AddQueryPattern("update test_table .*", &sqltypes.Result{})
+	throttler := &recordingTxThrottler{}
+	tsv.txThrottler = throttler
+	target := querypb.Target{TabletType: topodatapb.TabletType_PRIMARY}
+
+	for _, test := range []struct {
+		name    string
+		options *querypb.ExecuteOptions
+		want    int
+	}{
+		{name: "nil options", options: nil, want: 37},
+		{name: "no priority", options: &querypb.ExecuteOptions{}, want: 37},
+		{name: "explicit priority", options: &querypb.ExecuteOptions{Priority: "12"}, want: 12},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			state, err := tsv.Begin(ctx, &target, test.options)
+			require.NoError(t, err)
+			_, err = tsv.Rollback(ctx, &target, state.TransactionID)
+			require.NoError(t, err)
+			assert.Equal(t, []int{test.want}, throttler.takePriorities(), "Begin")
+
+			_, err = tsv.Execute(ctx, &target, "update test_table set `name` = 2 where pk = 1", nil, 0, 0, test.options)
+			require.NoError(t, err)
+			assert.Equal(t, []int{test.want}, throttler.takePriorities(), "autocommit DML")
+		})
+	}
+}
