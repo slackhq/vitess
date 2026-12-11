@@ -31,46 +31,67 @@ import (
 // changing the health state.
 func TestSnakeDropTimerReArmsAfterEarlyFire(t *testing.T) {
 	ms := int64(time.Millisecond)
-	clock := newTestClock()
-	// No DropTimerFired callback, so no real timer runs; the test fires it.
-	s := NewSnake[int](SnakeConfig{
-		CoDel: catchUpCoDelConfig(), // 5ms target, 100ms interval, 100ms minimum drop delay
-		Mode:  func() Mode { return ModeEnabled },
-	})
-	s.clockFunc = clock.nowFunc
-	s.q.nowNs = clock.nowFunc
-
-	// Burst 1 arms the timer for 100ms.
-	s.Enqueue(0)
-	require.True(t, s.dropTimerArmed)
-	require.Equal(t, 100*ms, s.dropTimerExpectedNs)
-	clock.now = 40 * ms
-	s.Dequeue()
-
-	// Burst 2 re-seeds dropNextNs to 160ms; the armed timer keeps 100ms. The
-	// pool then stalls: no Get or Put from here on.
-	clock.now = 60 * ms
 	const waiters = 10
-	for i := 1; i <= waiters; i++ {
-		s.Enqueue(i)
-	}
-	require.Equal(t, 160*ms, s.q.dropNextNs)
-	require.Equal(t, 100*ms, s.dropTimerExpectedNs)
-	count, dropping := s.q.count, s.q.dropping
+	for _, tc := range []struct {
+		name     string
+		dropping bool
+	}{
+		{name: "dropping", dropping: true},
+		// A dequeue under target clears dropping while droppable work stays
+		// queued. lockedArmDropTimer would set dropping again, so this case
+		// fails if the early path uses it.
+		{name: "not dropping", dropping: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := newTestClock()
+			// No DropTimerFired callback, so no real timer runs; the test fires it.
+			s := NewSnake[int](SnakeConfig{
+				CoDel: catchUpCoDelConfig(), // 5ms target, 100ms interval, 100ms minimum drop delay
+				Mode:  func() Mode { return ModeEnabled },
+			})
+			s.clockFunc = clock.nowFunc
+			s.q.nowNs = clock.nowFunc
 
-	clock.now = 100 * ms
-	assert.Empty(t, s.LockedDropTimerFired(), "the early fire must not shed")
-	assert.Equal(t, count, s.q.count)
-	assert.Equal(t, dropping, s.q.dropping)
-	require.True(t, s.dropTimerArmed, "the early fire must leave a timer armed")
+			// Burst 1 arms the timer for 100ms.
+			s.Enqueue(0)
+			require.True(t, s.dropTimerArmed)
+			require.Equal(t, 100*ms, s.dropTimerExpectedNs)
+			clock.now = 40 * ms
+			s.Dequeue()
 
-	// Later fires shed down to the floor with no other traffic.
-	shed := 0
-	for range 50 {
-		require.True(t, s.dropTimerArmed)
-		clock.now = s.dropTimerExpectedNs
-		shed += len(s.LockedDropTimerFired())
+			// Burst 2 re-seeds dropNextNs to 160ms; the armed timer keeps 100ms.
+			clock.now = 60 * ms
+			for i := 1; i <= waiters; i++ {
+				s.Enqueue(i)
+			}
+			queued := waiters
+			if !tc.dropping {
+				clock.now = 61 * ms
+				s.Dequeue() // waited 1ms, under the 5ms target
+				queued--
+			}
+			// The pool now stalls: no Get or Put from here on.
+			require.Equal(t, 160*ms, s.q.dropNextNs)
+			require.Equal(t, 100*ms, s.dropTimerExpectedNs)
+			require.Equal(t, tc.dropping, s.q.dropping)
+			require.Equal(t, queued, s.q.droppableLen)
+			count := s.q.count
+
+			clock.now = 100 * ms
+			assert.Empty(t, s.LockedDropTimerFired(), "the early fire must not shed")
+			assert.Equal(t, count, s.q.count)
+			assert.Equal(t, tc.dropping, s.q.dropping)
+			require.True(t, s.dropTimerArmed, "the early fire must leave a timer armed")
+
+			// Later fires shed down to the floor with no other traffic.
+			shed := 0
+			for range 50 {
+				require.True(t, s.dropTimerArmed)
+				clock.now = s.dropTimerExpectedNs
+				shed += len(s.LockedDropTimerFired())
+			}
+			assert.Equal(t, queued-keepDroppableFloor, shed)
+			assert.Equal(t, keepDroppableFloor, s.q.droppableLen)
+		})
 	}
-	assert.Equal(t, waiters-keepDroppableFloor, shed)
-	assert.Equal(t, keepDroppableFloor, s.q.droppableLen)
 }
