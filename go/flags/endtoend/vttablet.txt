@@ -225,6 +225,10 @@ Flags:
       --loadshed-olap-read-interval-ratio float                          CoDel observation interval for the olap-read load shedder, as a multiple of its target. (default 20)
       --loadshed-olap-read-mode loadshed-mode                            Load shedding mode for the olap-read pool: off, shadow, enabled, or enabled-replicas. (default off)
       --loadshed-olap-read-target duration                               CoDel target delay for the olap-read load shedder. (default 5ms)
+      --loadshed-oltp-read-admission-fixed-tokens int                    Token limit for oltp-read admission. Required above 0 when admission is enabled.
+      --loadshed-oltp-read-admission-long-lane int                       Escaped oltp-read queries allowed at once, per CPU. (default 4)
+      --loadshed-oltp-read-admission-long-lane-min int                   Minimum escaped oltp-read queries allowed at once, whatever the CPU count. (default 48)
+      --loadshed-oltp-read-admission-mode admission-mode                 Read-pool admission mode for the oltp-read pool: off or enabled. (default off)
       --loadshed-oltp-read-default-priority int                          Default priority assigned to OLTP reads that lack priority information. (default 100)
       --loadshed-oltp-read-initial-target duration                       Initial CoDel target delay for the oltp-read load shedder. 0 uses its normal target.
       --loadshed-oltp-read-interval-ratio float                          CoDel observation interval for the oltp-read load shedder, as a multiple of its target. (default 20)

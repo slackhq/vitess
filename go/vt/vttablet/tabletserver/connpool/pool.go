@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"runtime"
 	"strings"
 	"time"
 
@@ -70,6 +71,19 @@ func (c loadshedPoolConfig) LoadshedConfig(poolName string) loadshed.SnakeConfig
 	}
 }
 
+func admissionConfig(env tabletenv.Env, poolName string) smartconnpool.AdmissionConfig {
+	config := env.Config()
+	if config == nil || poolName != "ConnPool" || !config.LoadshedOltpReadAdmission.IsEnabled() {
+		return smartconnpool.AdmissionConfig{}
+	}
+	admission := config.LoadshedOltpReadAdmission
+	return smartconnpool.AdmissionConfig{
+		Enabled:  true,
+		Tokens:   int64(admission.FixedTokens),
+		LongLane: int64(admission.LongLaneLimit(runtime.NumCPU())),
+	}
+}
+
 // Pool implements a custom connection pool for tabletserver.
 // It's similar to dbconnpool.ConnPool, but the connections it creates
 // come with built-in ability to kill in-flight queries. These connections
@@ -104,6 +118,7 @@ func NewPool(env tabletenv.Env, name string, cfg tabletenv.ConnPoolConfig) *Pool
 		WaiterCapDryRun: cfg.WaiterCapDryRun,
 		PoolName:        name,
 		PoolConfig:      loadshedPoolConfig{env: env},
+		Admission:       admissionConfig(env, name),
 	}
 
 	if name != "" {

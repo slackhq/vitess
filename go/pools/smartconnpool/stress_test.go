@@ -257,3 +257,134 @@ func TestStress(t *testing.T) {
 		})
 	}
 }
+
+func TestAdmissionStress(t *testing.T) {
+	const (
+		parallelism = 16
+		capacity    = 6
+		tokens      = 3
+		longLane    = 2
+		duration    = 2 * time.Second
+	)
+
+	connect := func(ctx context.Context) (*StressConn, error) {
+		return &StressConn{}, nil
+	}
+	settings := []*Setting{nil, NewSetting("set a=1", "set a=0"), NewSetting("set b=1", "set b=0")}
+	modes := []loadshed.Mode{loadshed.ModeOff, loadshed.ModeShadow, loadshed.ModeEnabled}
+
+	tests := []struct {
+		name       string
+		poolConfig PoolConfig
+		toggle     bool
+		close      bool
+	}{
+		{name: "snake off"},
+		{name: "snake shadow", poolConfig: newMutableTestPoolConfig(loadshed.ModeShadow)},
+		{name: "snake enabled", poolConfig: newMutableTestPoolConfig(loadshed.ModeEnabled)},
+		{name: "snake toggling", poolConfig: newMutableTestPoolConfig(loadshed.ModeOff), toggle: true},
+		{name: "pool close", close: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pool := NewPool[*StressConn](&Config[*StressConn]{
+				Capacity:   capacity,
+				PoolName:   "ConnPool",
+				PoolConfig: tt.poolConfig,
+				Admission:  AdmissionConfig{Enabled: true, Tokens: tokens, LongLane: longLane},
+			}).Open(connect, nil)
+			t.Cleanup(pool.Close)
+
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			stopAt := time.Now().Add(duration)
+			var completed, escapes atomic.Int64
+			closed := false
+
+			// Each round ends with no outside calls into the pool, so a waiter whose
+			// wakeup was lost stays queued until the stranded check finds it.
+			for round := 0; time.Now().Before(stopAt) && !closed; round++ {
+				pool.SetAdmissionTokenLimit(int64(1 + round%(capacity+1)))
+				pool.SetAdmissionLongLane(int64(round % (longLane + 1)))
+				if tt.toggle {
+					tt.poolConfig.(*mutableTestPoolConfig).setMode(modes[round%len(modes)])
+				}
+
+				var wg errgroup.Group
+				if round%4 == 1 {
+					wg.Go(func() error {
+						runtime.Gosched()
+						pool.SetAdmissionTokenLimit(1)
+						return nil
+					})
+				}
+				if tt.close && round == 100 {
+					closed = true
+					wg.Go(func() error {
+						pool.Close()
+						return nil
+					})
+				}
+				for w := range parallelism {
+					tid := int32(w + 1)
+					patient := w%2 == 0
+					wg.Go(func() error {
+						for i := range 3 {
+							getCtx, getCancel := ctx, context.CancelFunc(func() {})
+							if !patient {
+								getCtx, getCancel = context.WithTimeout(ctx, time.Duration((i+round)%3)*time.Millisecond)
+							}
+							conn, err := pool.Get(getCtx, settings[i%len(settings)])
+							getCancel()
+							if err != nil {
+								switch {
+								case errors.Is(err, ErrPoolLoadShed):
+								case !patient && (errors.Is(err, ErrTimeout) || errors.Is(err, ErrCtxTimeout)):
+								case tt.close && errors.Is(err, ErrConnPoolClosed):
+									return nil
+								default:
+									return fmt.Errorf("worker %d: %w", tid, err)
+								}
+								continue
+							}
+
+							if previousOwner := conn.Conn.owner.Swap(tid); previousOwner != 0 {
+								conn.Recycle()
+								return fmt.Errorf("owner race: %d with %d", tid, previousOwner)
+							}
+							if (i+w+round)%3 == 0 && conn.Escape() {
+								escapes.Add(1)
+							}
+							if i == 1 {
+								time.Sleep(50 * time.Microsecond)
+							}
+							runtime.Gosched()
+							if previousOwner := conn.Conn.owner.Swap(0); previousOwner != tid {
+								conn.Recycle()
+								return fmt.Errorf("owner race: %d with %d", previousOwner, tid)
+							}
+							conn.Recycle()
+							completed.Add(1)
+						}
+						return nil
+					})
+				}
+				require.NoError(t, wg.Wait())
+			}
+
+			assert.Equal(t, tt.close, closed)
+			assert.Positive(t, completed.Load())
+			assert.Positive(t, escapes.Load())
+			assert.Equal(t, escapes.Load(), pool.AdmissionEscapes())
+			assert.Zero(t, pool.AdmissionStrandedWaitTime(), "waiters were stranded with a token and a connection free")
+			assert.Zero(t, pool.WaitersQueued())
+			assert.Zero(t, pool.InUse())
+			assert.Zero(t, pool.AdmissionTokensInUse())
+			assert.Zero(t, pool.AdmissionLongLaneInUse())
+			if tt.close {
+				assert.Zero(t, pool.Active())
+			}
+		})
+	}
+}

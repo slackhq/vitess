@@ -35,6 +35,7 @@ type Pooled[C Connection] struct {
 	timeCreated timestamp
 	timeUsed    timestamp
 	pool        *ConnPool[C]
+	hold        atomic.Int32
 
 	Conn C
 }
@@ -48,9 +49,9 @@ func (dbc *Pooled[C]) Recycle() {
 	case dbc.pool == nil:
 		dbc.Conn.Close()
 	case dbc.Conn.IsClosed():
-		dbc.pool.put(nil)
+		dbc.pool.putHold(nil, dbc.takeHold())
 	default:
-		dbc.pool.put(dbc)
+		dbc.pool.putHold(dbc, dbc.takeHold())
 	}
 }
 
@@ -58,6 +59,13 @@ func (dbc *Pooled[C]) Taint() {
 	if dbc.pool == nil {
 		return
 	}
-	dbc.pool.put(nil)
+	dbc.pool.putHold(nil, dbc.takeHold())
 	dbc.pool = nil
+}
+
+func (dbc *Pooled[C]) takeHold() int32 {
+	if dbc.pool.admission == nil {
+		return holdNone
+	}
+	return dbc.hold.Swap(holdNone)
 }
