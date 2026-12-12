@@ -242,6 +242,7 @@ func (pool *ConnPool[C]) open() {
 	pool.setIdleCount()
 	if pool.admission != nil {
 		pool.admission.strandedSince = time.Time{}
+		pool.admission.connectFailed.Store(false)
 	}
 
 	// The expire worker takes care of removing from the waiter list any clients whose

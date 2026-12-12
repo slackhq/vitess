@@ -469,6 +469,23 @@ func TestAdmissionStrandedWaitTime(t *testing.T) {
 	holder.Recycle()
 }
 
+func TestAdmissionOldConnectFailureDoesNotHideStranding(t *testing.T) {
+	p := newAdmissionTestPool(t, 2, 1, 1, nil)
+	p.wait.onEnqueued = nil
+	holder := p.mustGet(t, nil)
+	waiting := p.getAsync(t.Context(), nil)
+	p.waitForWaiters(t, 1)
+
+	p.admission.connectFailed.Store(true)
+	time.Sleep(250 * time.Millisecond)
+	p.admission.limit.Store(2)
+	served := requireServed(t, waiting)
+	assert.Positive(t, p.AdmissionStrandedWaitTime())
+	p.admission.strandedNs.Store(0)
+	served.Recycle()
+	holder.Recycle()
+}
+
 func TestAdmissionConnectFailureIsNotStranded(t *testing.T) {
 	p := newAdmissionTestPool(t, 2, 1, 1, nil)
 	holder := p.mustGet(t, nil)

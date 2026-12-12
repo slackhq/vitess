@@ -260,7 +260,6 @@ func (pool *ConnPool[C]) admitWaiters() {
 			}
 			continue
 		}
-		a.connectFailed.Store(false)
 		conn.timeUsed.update()
 		if pool.wait.tryReturnConn(conn) {
 			a.admitting.Add(-1)
@@ -283,14 +282,16 @@ func (pool *ConnPool[C]) strandedNow() bool {
 // checkStranded runs on the expire worker. Waiters are stranded when a token
 // and a connection are free, nothing is admitting, and no admission was
 // attempted since the last check. It records the stranded time, then serves
-// them. After a failed connect it only retries, since the wait is not stranded.
+// them. If a connect failed since the last check it only retries, since the
+// wait is not stranded.
 func (pool *ConnPool[C]) checkStranded(now time.Time) {
 	a := pool.admission
+	failed := a.connectFailed.Swap(false)
 	if !pool.strandedNow() {
 		a.strandedSince = time.Time{}
 		return
 	}
-	if a.connectFailed.Load() {
+	if failed {
 		a.strandedSince = time.Time{}
 		pool.admitWaiters()
 		return

@@ -304,7 +304,7 @@ func TestAdmissionStress(t *testing.T) {
 
 			// Each round ends with no outside calls into the pool, so a waiter whose
 			// wakeup was lost stays queued until the stranded check finds it.
-			for round := 0; time.Now().Before(stopAt) && !closed; round++ {
+			for round := 0; (tt.close || time.Now().Before(stopAt)) && !closed; round++ {
 				pool.SetAdmissionTokenLimit(int64(1 + round%(capacity+1)))
 				pool.SetAdmissionLongLane(int64(round % (longLane + 1)))
 				if tt.toggle {
@@ -341,7 +341,7 @@ func TestAdmissionStress(t *testing.T) {
 								switch {
 								case errors.Is(err, ErrPoolLoadShed):
 								case !patient && (errors.Is(err, ErrTimeout) || errors.Is(err, ErrCtxTimeout)):
-								case tt.close && (errors.Is(err, ErrConnPoolClosed) || errors.Is(err, ErrTimeout)):
+								case closed && (errors.Is(err, ErrConnPoolClosed) || errors.Is(err, ErrTimeout)):
 									return nil
 								default:
 									return fmt.Errorf("worker %d: %w", tid, err)
