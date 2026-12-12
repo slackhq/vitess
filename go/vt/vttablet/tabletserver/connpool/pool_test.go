@@ -18,6 +18,7 @@ package connpool
 
 import (
 	"context"
+	"runtime"
 	"testing"
 	"time"
 
@@ -61,6 +62,29 @@ func TestLoadshedConfigMissing(t *testing.T) {
 			assert.Equal(t, loadshed.SnakeConfig{}, adapter.LoadshedConfig("ConnPool"))
 		}
 	}
+}
+
+func TestAdmissionConfigOnlyForOltpReadPool(t *testing.T) {
+	cfg := tabletenv.NewDefaultConfig()
+	env := tabletenv.NewEnv(vtenv.NewTestEnv(), cfg, t.Name())
+	assert.Equal(t, smartconnpool.AdmissionConfig{}, admissionConfig(env, "ConnPool"))
+
+	cfg.LoadshedOltpReadAdmission.Mode = tabletenv.AdmissionModeEnabled
+	cfg.LoadshedOltpReadAdmission.FixedTokens = 12
+	assert.Equal(t, smartconnpool.AdmissionConfig{
+		Enabled:  true,
+		Tokens:   12,
+		LongLane: int64(cfg.LoadshedOltpReadAdmission.LongLaneLimit(runtime.GOMAXPROCS(0))),
+	}, admissionConfig(env, "ConnPool"))
+	for _, name := range []string{"StreamConnPool", "TransactionPool", "FoundRowsPool", ""} {
+		assert.Equal(t, smartconnpool.AdmissionConfig{}, admissionConfig(env, name), name)
+	}
+	assert.Equal(t, smartconnpool.AdmissionConfig{}, admissionConfig(tabletenv.NewEnv(vtenv.NewTestEnv(), nil, t.Name()), "ConnPool"))
+
+	pool := NewPool(env, "ConnPool", tabletenv.ConnPoolConfig{Size: 16})
+	assert.True(t, pool.AdmissionEnabled())
+	assert.EqualValues(t, 12, pool.AdmissionTokenLimit())
+	assert.False(t, NewPool(env, "StreamConnPool", tabletenv.ConnPoolConfig{Size: 16}).AdmissionEnabled())
 }
 
 func TestLoadshedModeFollowsTabletType(t *testing.T) {

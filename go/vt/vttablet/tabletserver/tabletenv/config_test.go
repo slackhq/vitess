@@ -600,6 +600,62 @@ func TestLoadshedFlagsAreIndependentPerPool(t *testing.T) {
 	assert.Equal(t, 23*time.Millisecond, currentConfig.LoadshedTx.InitialTarget)
 }
 
+func TestAdmissionFlags(t *testing.T) {
+	original := currentConfig
+	t.Cleanup(func() { currentConfig = original })
+
+	currentConfig = *NewDefaultConfig()
+	assert.False(t, currentConfig.LoadshedOltpReadAdmission.IsEnabled())
+	assert.Equal(t, 48, currentConfig.LoadshedOltpReadAdmission.LongLaneLimit(8))
+	assert.Equal(t, 64, currentConfig.LoadshedOltpReadAdmission.LongLaneLimit(16))
+
+	fs := pflag.NewFlagSet("TestAdmissionFlags", pflag.ContinueOnError)
+	registerTabletEnvFlags(fs)
+	require.Error(t, fs.Set("loadshed-oltp-read-admission-mode", "shadow"))
+	require.NoError(t, fs.Set("loadshed-oltp-read-admission-mode", "enabled"))
+	require.NoError(t, fs.Set("loadshed-oltp-read-admission-fixed-tokens", "12"))
+	require.NoError(t, fs.Set("loadshed-oltp-read-admission-long-lane", "2"))
+	require.NoError(t, fs.Set("loadshed-oltp-read-admission-long-lane-min", "5"))
+
+	assert.Equal(t, AdmissionConfig{Mode: AdmissionModeEnabled, FixedTokens: 12, LongLane: 2, LongLaneMin: 5}, currentConfig.LoadshedOltpReadAdmission)
+	assert.True(t, currentConfig.LoadshedOltpReadAdmission.IsEnabled())
+	assert.Equal(t, 5, currentConfig.LoadshedOltpReadAdmission.LongLaneLimit(2))
+	assert.Equal(t, 8, currentConfig.LoadshedOltpReadAdmission.LongLaneLimit(4))
+}
+
+func TestVerifyAdmissionConfig(t *testing.T) {
+	tests := []struct {
+		name   string
+		config AdmissionConfig
+		err    string
+	}{
+		{name: "default"},
+		{name: "off ignores tokens", config: AdmissionConfig{Mode: AdmissionModeOff, FixedTokens: 1000}},
+		{name: "enabled", config: AdmissionConfig{Mode: AdmissionModeEnabled, FixedTokens: 10}},
+		{name: "enabled at pool size", config: AdmissionConfig{Mode: AdmissionModeEnabled, FixedTokens: 16}},
+		{name: "enabled without tokens", config: AdmissionConfig{Mode: AdmissionModeEnabled}, err: "fixed-tokens must be > 0"},
+		{name: "tokens above pool size", config: AdmissionConfig{Mode: AdmissionModeEnabled, FixedTokens: 17}, err: "must be <= --queryserver-config-pool-size"},
+		{name: "negative tokens", config: AdmissionConfig{FixedTokens: -1}, err: "fixed-tokens must be >= 0"},
+		{name: "negative long lane", config: AdmissionConfig{LongLane: -1}, err: "long-lane must be >= 0"},
+		{name: "negative long lane min", config: AdmissionConfig{LongLaneMin: -1}, err: "long-lane-min must be >= 0"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := NewDefaultConfig()
+			cfg.OltpReadPool.Size = 16
+			if tt.config != (AdmissionConfig{}) {
+				cfg.LoadshedOltpReadAdmission = tt.config
+			}
+			err := cfg.Verify()
+			if tt.err == "" {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorContains(t, err, tt.err)
+			}
+		})
+	}
+}
+
 func TestLoadshedConfigWiring(t *testing.T) {
 	cfg := NewDefaultConfig()
 	oltp := cfg.LoadshedConfig("ConnPool")

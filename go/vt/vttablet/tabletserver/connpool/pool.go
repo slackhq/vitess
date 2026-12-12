@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"runtime"
 	"strings"
 	"time"
 
@@ -52,9 +53,10 @@ func (c loadshedPoolConfig) LoadshedConfig(poolName string) loadshed.SnakeConfig
 		return loadshed.SnakeConfig{}
 	}
 	defaultPriority := c.env.Config().TxThrottlerDefaultPriority
-	if poolName == "ConnPool" {
+	switch poolName {
+	case "ConnPool":
 		defaultPriority = c.env.Config().LoadshedOltpReadDefaultPriority
-	} else if poolName == "StreamConnPool" {
+	case "StreamConnPool":
 		defaultPriority = c.env.Config().LoadshedOlapReadDefaultPriority
 	}
 	return loadshed.SnakeConfig{
@@ -67,6 +69,19 @@ func (c loadshedPoolConfig) LoadshedConfig(poolName string) loadshed.SnakeConfig
 			return mode.EffectiveMode(c.env.TabletType())
 		},
 		CoDel: config.CoDelConfig(),
+	}
+}
+
+func admissionConfig(env tabletenv.Env, poolName string) smartconnpool.AdmissionConfig {
+	config := env.Config()
+	if config == nil || poolName != "ConnPool" || !config.LoadshedOltpReadAdmission.IsEnabled() {
+		return smartconnpool.AdmissionConfig{}
+	}
+	admission := config.LoadshedOltpReadAdmission
+	return smartconnpool.AdmissionConfig{
+		Enabled:  true,
+		Tokens:   int64(admission.FixedTokens),
+		LongLane: int64(admission.LongLaneLimit(runtime.GOMAXPROCS(0))),
 	}
 }
 
@@ -104,6 +119,7 @@ func NewPool(env tabletenv.Env, name string, cfg tabletenv.ConnPoolConfig) *Pool
 		WaiterCapDryRun: cfg.WaiterCapDryRun,
 		PoolName:        name,
 		PoolConfig:      loadshedPoolConfig{env: env},
+		Admission:       admissionConfig(env, name),
 	}
 
 	if name != "" {
