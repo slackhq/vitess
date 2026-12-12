@@ -201,10 +201,11 @@ func review943TwoShortWaits(t *testing.T, mode Mode, codel CoDelConfig) (*Snake[
 	return s, clock
 }
 
-// After those two waits the queue is empty and nothing was ever over target, so the
-// controller should be idle (dropNextNs == 0) or still have a timer pending. It has
-// neither: dropNextNs is left set with no timer to clear it. Shadow is the control: it
-// resets the controller on every enqueue and is not affected.
+// After those two waits the queue is empty and nothing was ever over target, yet in
+// enabled mode dropNextNs is left set with no timer to clear it. The next waiter must
+// not pay for the time the queue sat idle: at 7c33e79f2a it stepped the control law once
+// per missed interval under the pool mutex. Shadow is the control: it resets the
+// controller on every enqueue.
 func TestReview943_Bug_StaleEpisodeAfterTwoShortWaits(t *testing.T) {
 	for _, mode := range []Mode{ModeShadow, ModeEnabled} {
 		t.Run(string(mode), func(t *testing.T) {
@@ -212,8 +213,6 @@ func TestReview943_Bug_StaleEpisodeAfterTwoShortWaits(t *testing.T) {
 
 			t.Logf("queue empty: count=%d dropNextIn=%v timerArmed=%v",
 				s.q.count, time.Duration(s.q.dropNextNs-clock.now), s.dropTimerArmed)
-			assert.True(t, s.q.dropNextNs == 0 || s.dropTimerArmed,
-				"queue is empty, dropNextNs is still set and no timer is armed: the next waiter replays every missed interval under the pool mutex")
 
 			steps := 0
 			interval := s.q.cfg.IntervalNs
@@ -221,6 +220,8 @@ func TestReview943_Bug_StaleEpisodeAfterTwoShortWaits(t *testing.T) {
 			clock.advance((24 * time.Hour).Nanoseconds())
 			s.Enqueue(3)
 			t.Logf("first waiter after 24h idle: %d control-law steps", steps)
+			assert.LessOrEqual(t, steps, 10,
+				"the first waiter after a 24h idle replays the missed intervals under the pool mutex")
 		})
 	}
 }
