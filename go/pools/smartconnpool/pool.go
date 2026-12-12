@@ -240,6 +240,9 @@ func (pool *ConnPool[C]) open() {
 
 	pool.capacity.Store(pool.config.maxCapacity)
 	pool.setIdleCount()
+	if pool.admission != nil {
+		pool.admission.strandedSince = time.Time{}
+	}
 
 	// The expire worker takes care of removing from the waiter list any clients whose
 	// context has been cancelled.
@@ -692,8 +695,6 @@ func (pool *ConnPool[C]) get(ctx context.Context, priority int) (*Pooled[C], err
 		conn *Pooled[C]
 		err  error
 	)
-	// with admission on, a borrow needs a token before it may take a connection;
-	// without one it waits, and whoever serves it hands it a token and a connection
 	if pool.admission == nil || pool.admission.tryAcquire() {
 		// best case: if there's a connection in the clean stack, return it right away
 		if conn := pool.pop(&pool.clean); conn != nil {
@@ -980,6 +981,7 @@ func (pool *ConnPool[C]) closeIdleResources(now time.Time) {
 			err := pool.connReopen(context.Background(), conn, mono)
 			if err != nil {
 				pool.closedConn()
+				pool.admitWaiters()
 				continue
 			}
 

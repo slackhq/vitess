@@ -81,7 +81,7 @@ func admissionConfig(env tabletenv.Env, poolName string) smartconnpool.Admission
 	return smartconnpool.AdmissionConfig{
 		Enabled:  true,
 		Tokens:   int64(admission.FixedTokens),
-		LongLane: int64(admission.LongLaneLimit(runtime.NumCPU())),
+		LongLane: int64(admission.LongLaneLimit(runtime.GOMAXPROCS(0))),
 	}
 }
 

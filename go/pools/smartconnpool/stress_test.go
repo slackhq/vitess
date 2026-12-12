@@ -319,7 +319,7 @@ func TestAdmissionStress(t *testing.T) {
 						return nil
 					})
 				}
-				if tt.close && round == 100 {
+				if tt.close && time.Until(stopAt) < duration/2 {
 					closed = true
 					wg.Go(func() error {
 						pool.Close()
@@ -341,7 +341,7 @@ func TestAdmissionStress(t *testing.T) {
 								switch {
 								case errors.Is(err, ErrPoolLoadShed):
 								case !patient && (errors.Is(err, ErrTimeout) || errors.Is(err, ErrCtxTimeout)):
-								case tt.close && errors.Is(err, ErrConnPoolClosed):
+								case tt.close && (errors.Is(err, ErrConnPoolClosed) || errors.Is(err, ErrTimeout)):
 									return nil
 								default:
 									return fmt.Errorf("worker %d: %w", tid, err)

@@ -18,7 +18,6 @@ package smartconnpool
 
 import (
 	"context"
-	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -51,7 +50,7 @@ type admission struct {
 	strandedNs    atomic.Int64
 	attempts      atomic.Int64
 	admitting     atomic.Int64
-	strandedMu    sync.Mutex
+	connectFailed atomic.Bool
 	strandedSince time.Time
 	lastAttempts  int64
 }
@@ -154,9 +153,10 @@ func (pool *ConnPool[C]) SetAdmissionLongLane(limit int64) {
 // gives its token back and keeps its connection, which then counts only
 // against capacity. It returns false, and the connection keeps its token, when
 // admission is off, the connection holds no token, or the long lane is full.
+// Only the borrower may call it, before Recycle or Taint.
 func (dbc *Pooled[C]) Escape() bool {
 	pool := dbc.pool
-	if pool == nil || pool.admission == nil {
+	if pool == nil || pool.admission == nil || dbc.hold.Load() != holdToken {
 		return false
 	}
 	a := pool.admission
@@ -250,11 +250,17 @@ func (pool *ConnPool[C]) admitWaiters() {
 		if conn == nil {
 			a.inUse.Add(-1)
 			a.admitting.Add(-1)
-			if err != nil || !pool.connectionObtainable() {
+			if err != nil {
+				a.connectFailed.Store(true)
+				if !pool.hasIdleConnection() {
+					return
+				}
+			} else if !pool.connectionObtainable() {
 				return
 			}
 			continue
 		}
+		a.connectFailed.Store(false)
 		conn.timeUsed.update()
 		if pool.wait.tryReturnConn(conn) {
 			a.admitting.Add(-1)
@@ -277,13 +283,16 @@ func (pool *ConnPool[C]) strandedNow() bool {
 // checkStranded runs on the expire worker. Waiters are stranded when a token
 // and a connection are free, nothing is admitting, and no admission was
 // attempted since the last check. It records the stranded time, then serves
-// them.
+// them. After a failed connect it only retries, since the wait is not stranded.
 func (pool *ConnPool[C]) checkStranded(now time.Time) {
 	a := pool.admission
-	a.strandedMu.Lock()
-	defer a.strandedMu.Unlock()
 	if !pool.strandedNow() {
 		a.strandedSince = time.Time{}
+		return
+	}
+	if a.connectFailed.Load() {
+		a.strandedSince = time.Time{}
+		pool.admitWaiters()
 		return
 	}
 	attempts := a.attempts.Load()

@@ -106,6 +106,7 @@ func requireServed(t *testing.T, result <-chan getResult) *Pooled[*TestConn] {
 }
 
 func TestAdmissionKeepsStacksAligned(t *testing.T) {
+	assert.LessOrEqual(t, unsafe.Sizeof(ConnPool[*TestConn]{}), uintptr(512))
 	for _, enabled := range []bool{false, true} {
 		pool := NewPool(&Config[*TestConn]{
 			Capacity:  1,
@@ -465,6 +466,23 @@ func TestAdmissionStrandedWaitTime(t *testing.T) {
 	assert.Positive(t, p.AdmissionStrandedWaitTime())
 	p.admission.strandedNs.Store(0)
 	served.Recycle()
+	holder.Recycle()
+}
+
+func TestAdmissionConnectFailureIsNotStranded(t *testing.T) {
+	p := newAdmissionTestPool(t, 2, 1, 1, nil)
+	holder := p.mustGet(t, nil)
+	waiting := p.getAsync(t.Context(), nil)
+	p.waitForWaiters(t, 1)
+
+	p.state.chaos.failConnect.Store(true)
+	require.True(t, holder.Escape())
+	time.Sleep(350 * time.Millisecond)
+	assert.Zero(t, p.AdmissionStrandedWaitTime())
+	requireWaiting(t, waiting)
+
+	p.state.chaos.failConnect.Store(false)
+	requireServed(t, waiting).Recycle()
 	holder.Recycle()
 }
 

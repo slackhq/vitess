@@ -74,7 +74,7 @@ func TestAdmissionConfigOnlyForOltpReadPool(t *testing.T) {
 	assert.Equal(t, smartconnpool.AdmissionConfig{
 		Enabled:  true,
 		Tokens:   12,
-		LongLane: int64(cfg.LoadshedOltpReadAdmission.LongLaneLimit(runtime.NumCPU())),
+		LongLane: int64(cfg.LoadshedOltpReadAdmission.LongLaneLimit(runtime.GOMAXPROCS(0))),
 	}, admissionConfig(env, "ConnPool"))
 	for _, name := range []string{"StreamConnPool", "TransactionPool", "FoundRowsPool", ""} {
 		assert.Equal(t, smartconnpool.AdmissionConfig{}, admissionConfig(env, name), name)
