@@ -53,9 +53,10 @@ func (c loadshedPoolConfig) LoadshedConfig(poolName string) loadshed.SnakeConfig
 		return loadshed.SnakeConfig{}
 	}
 	defaultPriority := c.env.Config().TxThrottlerDefaultPriority
-	if poolName == "ConnPool" {
+	switch poolName {
+	case "ConnPool":
 		defaultPriority = c.env.Config().LoadshedOltpReadDefaultPriority
-	} else if poolName == "StreamConnPool" {
+	case "StreamConnPool":
 		defaultPriority = c.env.Config().LoadshedOlapReadDefaultPriority
 	}
 	return loadshed.SnakeConfig{
