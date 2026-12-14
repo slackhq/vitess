@@ -109,8 +109,9 @@ type TabletServer struct {
 	consolidatorWaiterCap       atomic.Int64
 	consolidatorWaiterCapDryRun atomic.Bool
 
-	// admissionMu serializes /debug/env changes to OLTP read admission and
-	// guards config.LoadshedOltpReadAdmission, which they write back to.
+	// admissionMu serializes /debug/env changes to OLTP read admission and their
+	// writes back to config.LoadshedOltpReadAdmission. Config.Clone and
+	// MarshalJSON don't take it; nothing snapshots the live config at runtime.
 	admissionMu sync.Mutex
 
 	// These are sub-components of TabletServer.

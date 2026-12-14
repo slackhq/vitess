@@ -714,7 +714,7 @@ func (pool *ConnPool[C]) get(ctx context.Context, priority int) (*Pooled[C], err
 		// check if we have enough capacity to open a brand-new connection to return
 		conn, err = pool.getNew(ctx)
 		if err != nil {
-			pool.releaseHold(hold)
+			pool.freedCapacity(hold)
 			return nil, err
 		}
 		// if we don't have capacity, try popping a connection from any of the setting stacks
@@ -794,7 +794,7 @@ func (pool *ConnPool[C]) getWithSetting(ctx context.Context, setting *Setting, p
 		if conn == nil {
 			conn, err = pool.getNew(ctx)
 			if err != nil {
-				pool.releaseHold(hold)
+				pool.freedCapacity(hold)
 				return nil, err
 			}
 		}
