@@ -667,6 +667,7 @@ func BenchmarkAdmissionGetRecycle(b *testing.B) {
 		admission AdmissionConfig
 	}{
 		{name: "off"},
+		{name: "toggleable-off", admission: AdmissionConfig{Toggleable: true, Tokens: 64, LongLane: 64}},
 		{name: "on", admission: AdmissionConfig{Enabled: true, Tokens: 64, LongLane: 64}},
 	} {
 		b.Run(bc.name, func(b *testing.B) {
