@@ -238,6 +238,29 @@ func TestDebugEnvOltpReadAdmissionRejectsInvalidValues(t *testing.T) {
 	}
 }
 
+// The pool in these tests is closed, so FixedTokens is checked against the
+// configured pool size, and enabling rechecks tokens set at startup.
+func TestDebugEnvOltpReadAdmissionChecksTokensAgainstPoolSize(t *testing.T) {
+	tsv := newDebugEnvTabletServer(t)
+	pool := tsv.qe.conns
+	size := tsv.Config().OltpReadPool.Size
+	require.Zero(t, pool.Capacity())
+
+	postVar(t, tsv, "LoadshedOltpReadAdmissionFixedTokens", strconv.Itoa(size))
+	assert.Equal(t, size, tsv.Config().LoadshedOltpReadAdmission.FixedTokens)
+
+	// Startup allows any token count while admission is off.
+	pool.SetAdmissionTokenLimit(int64(size + 1))
+	w := postVarResponse(tsv, "LoadshedOltpReadAdmissionMode", "enabled")
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.False(t, pool.AdmissionEnabled())
+
+	postVar(t, tsv, "LoadshedOltpReadAdmissionFixedTokens", "3")
+	postVar(t, tsv, "LoadshedOltpReadAdmissionMode", "enabled")
+	assert.True(t, pool.AdmissionEnabled())
+	assert.Equal(t, tabletenv.AdmissionModeEnabled, tsv.Config().LoadshedOltpReadAdmission.Mode)
+}
+
 // TestDebugEnvTopoCellInfoCacheTTL checks that TopoCellInfoCacheTTL changes the topo server's CellInfo cache
 // TTL in place, so the throttler's inventory reads pick it up without a vttablet restart.
 func TestDebugEnvTopoCellInfoCacheTTL(t *testing.T) {

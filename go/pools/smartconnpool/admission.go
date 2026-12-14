@@ -109,7 +109,8 @@ func (pool *ConnPool[C]) AdmissionEnabled() bool {
 // created without admission state, or when turning it on with a token limit of
 // 0. Connections borrowed while admission was off hold no token and don't
 // count against the limit; turning it off serves every waiter queued for a
-// token that capacity allows.
+// token that capacity allows. Returns already under way when it changes finish
+// under the old setting, so a few borrows right after enabling may hold no token.
 func (pool *ConnPool[C]) SetAdmissionEnabled(enabled bool) error {
 	a := pool.admission
 	if a == nil {
@@ -229,6 +230,18 @@ func (pool *ConnPool[C]) releaseHold(hold int32) {
 		return
 	}
 	pool.admitWaiters()
+}
+
+// closedBorrowed accounts for a borrowed connection that was closed instead of
+// returned. Its freed capacity can serve an admission waiter even when it held
+// no token, as a connection borrowed before admission was turned on does.
+func (pool *ConnPool[C]) closedBorrowed(hold int32) {
+	pool.closedConn()
+	if hold != holdNone {
+		pool.releaseHold(hold)
+	} else if pool.admissionOn() {
+		pool.admitWaiters()
+	}
 }
 
 // markBorrowed records a borrow. Idle connections hold nothing, so only a

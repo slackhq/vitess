@@ -203,6 +203,9 @@ func NewPool[C Connection](config *Config[C]) *ConnPool[C] {
 	}
 	pool.admission = newAdmission(config.Admission)
 	if pool.admission != nil {
+		// Stays wired while admission is off: a getter refused a token just
+		// before admission was turned off may enqueue after the serve that
+		// turning it off runs, and nothing else would wake it.
 		pool.wait.onEnqueued = pool.admitWaiters
 	}
 
@@ -254,6 +257,7 @@ func (pool *ConnPool[C]) open() {
 		}
 		if pool.admission != nil {
 			pool.admission.strandedSince = time.Time{}
+			pool.admission.connectFailed.Store(false)
 		}
 		if !pool.hasIdleConnection() {
 			return true
@@ -492,8 +496,7 @@ func (pool *ConnPool[C]) putHold(conn *Pooled[C], hold int32) {
 		// a connect timeout via the `db_connect_timeout_ms` config param.
 		conn, err = pool.connNew(context.Background())
 		if err != nil {
-			pool.closedConn()
-			pool.releaseHold(hold)
+			pool.closedBorrowed(hold)
 			return
 		}
 	} else {
@@ -506,8 +509,7 @@ func (pool *ConnPool[C]) putHold(conn *Pooled[C], hold int32) {
 			// Using context.Background() is fine since MySQL connection already enforces
 			// a connect timeout via the `db_connect_timeout_ms` config param.
 			if err := pool.connReopen(context.Background(), conn, conn.timeUsed.get()); err != nil {
-				pool.closedConn()
-				pool.releaseHold(hold)
+				pool.closedBorrowed(hold)
 				return
 			}
 		}
@@ -761,9 +763,8 @@ func (pool *ConnPool[C]) get(ctx context.Context, priority int) (*Pooled[C], err
 			conn.Close()
 			err = pool.connReopen(ctx, conn, monotonicNow())
 			if err != nil {
-				pool.closedConn()
 				conn.hold.Store(holdNone)
-				pool.releaseHold(hold)
+				pool.closedBorrowed(hold)
 				return nil, err
 			}
 		}
@@ -847,9 +848,8 @@ func (pool *ConnPool[C]) getWithSetting(ctx context.Context, setting *Setting, p
 				conn.Close()
 				err = pool.connReopen(ctx, conn, monotonicNow())
 				if err != nil {
-					pool.closedConn()
 					conn.hold.Store(holdNone)
-					pool.releaseHold(hold)
+					pool.closedBorrowed(hold)
 					return nil, err
 				}
 			}
@@ -858,9 +858,8 @@ func (pool *ConnPool[C]) getWithSetting(ctx context.Context, setting *Setting, p
 		// and close it without returning to the pool
 		if err := conn.Conn.ApplySetting(ctx, setting); err != nil {
 			conn.Close()
-			pool.closedConn()
 			conn.hold.Store(holdNone)
-			pool.releaseHold(hold)
+			pool.closedBorrowed(hold)
 			return nil, err
 		}
 	}

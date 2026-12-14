@@ -232,6 +232,42 @@ func TestAdmissionToggle(t *testing.T) {
 		served.Recycle()
 	})
 
+	t.Run("closing a conn borrowed while off serves a waiter", func(t *testing.T) {
+		p := newToggleableTestPool(t, 2, 2, false)
+		untracked := p.mustGet(t, nil)
+		require.NoError(t, p.SetAdmissionEnabled(true))
+		holder := p.mustGet(t, nil)
+
+		waiting := p.getAsync(t.Context(), nil)
+		p.waitForWaiters(t, 1)
+		p.state.chaos.failConnects.Store(1)
+		untracked.Taint()
+		assert.Zero(t, p.WaitersQueued(), "the freed capacity did not serve the waiter")
+		requireServed(t, waiting).Recycle()
+		holder.Recycle()
+		assert.Zero(t, p.AdmissionStrandedWaitTime())
+	})
+
+	t.Run("token holder returning after disable serves a waiter", func(t *testing.T) {
+		p := newToggleableTestPool(t, 1, 1, true)
+		holder := p.mustGet(t, nil)
+		require.NoError(t, p.SetAdmissionEnabled(false))
+		waiting := p.getAsync(t.Context(), nil)
+		p.waitForWaiters(t, 1)
+
+		holder.Recycle()
+		select {
+		case r := <-waiting:
+			require.NoError(t, r.err)
+			assert.Same(t, holder, r.conn)
+			assert.Equal(t, holdNone, r.conn.hold.Load())
+			r.conn.Recycle()
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "Get did not return")
+		}
+		assert.Zero(t, p.AdmissionTokensInUse())
+	})
+
 	t.Run("disabling releases escaped holds on return", func(t *testing.T) {
 		p := newToggleableTestPool(t, 4, 1, true)
 		holder := p.mustGet(t, nil)

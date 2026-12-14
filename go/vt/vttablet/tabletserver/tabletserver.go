@@ -109,8 +109,8 @@ type TabletServer struct {
 	consolidatorWaiterCap       atomic.Int64
 	consolidatorWaiterCapDryRun atomic.Bool
 
-	// admissionMu guards the long-lane settings in config.LoadshedOltpReadAdmission,
-	// which /debug/env can change at runtime.
+	// admissionMu serializes /debug/env changes to OLTP read admission and
+	// guards config.LoadshedOltpReadAdmission, which they write back to.
 	admissionMu sync.Mutex
 
 	// These are sub-components of TabletServer.
@@ -2067,7 +2067,31 @@ func (tsv *TabletServer) SetOltpReadAdmissionMode(value string) error {
 	if err := mode.Set(value); err != nil {
 		return err
 	}
-	return tsv.qe.conns.SetAdmissionEnabled(mode == tabletenv.AdmissionModeEnabled)
+	tsv.admissionMu.Lock()
+	defer tsv.admissionMu.Unlock()
+	if mode == tabletenv.AdmissionModeEnabled {
+		// Startup skips this check when admission starts off.
+		if err := tsv.checkAdmissionTokens(int(tsv.qe.conns.AdmissionTokenLimit())); err != nil {
+			return err
+		}
+	}
+	if err := tsv.qe.conns.SetAdmissionEnabled(mode == tabletenv.AdmissionModeEnabled); err != nil {
+		return err
+	}
+	tsv.config.LoadshedOltpReadAdmission.Mode = mode
+	return nil
+}
+
+func (tsv *TabletServer) checkAdmissionTokens(val int) error {
+	size := tsv.PoolSize()
+	if size == 0 {
+		// The pool is closed; it reopens at the configured size.
+		size = tsv.config.OltpReadPool.Size
+	}
+	if val <= 0 || val > size {
+		return fmt.Errorf("admission fixed tokens must be > 0 and <= the read pool size (%d), got %d", size, val)
+	}
+	return nil
 }
 
 // OltpReadAdmissionMode returns whether OLTP read-pool admission is on.
@@ -2080,15 +2104,13 @@ func (tsv *TabletServer) OltpReadAdmissionMode() tabletenv.AdmissionMode {
 
 // SetOltpReadAdmissionFixedTokens changes the OLTP read-pool token limit.
 func (tsv *TabletServer) SetOltpReadAdmissionFixedTokens(val int) error {
-	size := tsv.PoolSize()
-	if size == 0 {
-		// The pool is closed; it reopens at the configured size.
-		size = tsv.config.OltpReadPool.Size
-	}
-	if val <= 0 || val > size {
-		return fmt.Errorf("admission fixed tokens must be > 0 and <= the read pool size (%d)", size)
+	tsv.admissionMu.Lock()
+	defer tsv.admissionMu.Unlock()
+	if err := tsv.checkAdmissionTokens(val); err != nil {
+		return err
 	}
 	tsv.qe.conns.SetAdmissionTokenLimit(int64(val))
+	tsv.config.LoadshedOltpReadAdmission.FixedTokens = val
 	return nil
 }
 
