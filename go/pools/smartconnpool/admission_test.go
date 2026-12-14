@@ -148,6 +148,99 @@ func TestAdmissionOff(t *testing.T) {
 	assert.Same(t, conn, waiter)
 	waiter.Recycle()
 	assert.Zero(t, pool.AdmissionEscapes())
+	assert.Error(t, pool.SetAdmissionEnabled(true))
+}
+
+func newToggleableTestPool(t *testing.T, capacity, tokens int64, enabled bool) admissionTestPool {
+	t.Helper()
+	state := &TestState{}
+	pool := NewPool(&Config[*TestConn]{
+		Capacity:  capacity,
+		PoolName:  "ConnPool",
+		Admission: AdmissionConfig{Enabled: enabled, Toggleable: true, Tokens: tokens, LongLane: 1},
+	}).Open(newConnector(state), nil)
+	t.Cleanup(func() {
+		pool.Close()
+		assert.Zero(t, pool.AdmissionTokensInUse(), "tokens in use after close")
+		assert.Zero(t, pool.AdmissionLongLaneInUse(), "long lane in use after close")
+	})
+	return admissionTestPool{ConnPool: pool, state: state}
+}
+
+func TestAdmissionToggle(t *testing.T) {
+	t.Run("off until enabled", func(t *testing.T) {
+		p := newToggleableTestPool(t, 4, 1, false)
+		assert.False(t, p.AdmissionEnabled())
+		a := p.mustGet(t, nil)
+		b := p.mustGet(t, nil)
+		assert.Equal(t, holdNone, a.hold.Load())
+		assert.Zero(t, p.AdmissionTokensInUse())
+		assert.False(t, a.Escape())
+		a.Recycle()
+		b.Recycle()
+	})
+
+	t.Run("enable needs tokens", func(t *testing.T) {
+		p := newToggleableTestPool(t, 4, 0, false)
+		require.Error(t, p.SetAdmissionEnabled(true))
+		assert.False(t, p.AdmissionEnabled())
+		p.SetAdmissionTokenLimit(1)
+		require.NoError(t, p.SetAdmissionEnabled(true))
+		assert.True(t, p.AdmissionEnabled())
+	})
+
+	t.Run("enabling counts only new borrows", func(t *testing.T) {
+		p := newToggleableTestPool(t, 4, 1, false)
+		untracked := p.mustGet(t, nil)
+		require.NoError(t, p.SetAdmissionEnabled(true))
+
+		holder := p.mustGet(t, nil)
+		assert.Equal(t, holdToken, holder.hold.Load())
+		assert.EqualValues(t, 1, p.AdmissionTokensInUse())
+
+		waiting := p.getAsync(t.Context(), nil)
+		p.waitForWaiters(t, 1)
+		untracked.Recycle()
+		requireWaiting(t, waiting)
+		assert.EqualValues(t, 1, p.AdmissionTokensInUse())
+
+		holder.Recycle()
+		requireServed(t, waiting).Recycle()
+		assert.Zero(t, p.AdmissionTokensInUse())
+	})
+
+	t.Run("disabling serves waiters", func(t *testing.T) {
+		p := newToggleableTestPool(t, 4, 1, true)
+		holder := p.mustGet(t, nil)
+		waiting := p.getAsync(t.Context(), nil)
+		p.waitForWaiters(t, 1)
+
+		require.NoError(t, p.SetAdmissionEnabled(false))
+		var served *Pooled[*TestConn]
+		select {
+		case r := <-waiting:
+			require.NoError(t, r.err)
+			served = r.conn
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "Get did not return after disabling admission")
+		}
+		assert.Equal(t, holdNone, served.hold.Load())
+		assert.EqualValues(t, 1, p.AdmissionTokensInUse(), "the holder keeps its token")
+
+		holder.Recycle()
+		assert.Zero(t, p.AdmissionTokensInUse())
+		served.Recycle()
+	})
+
+	t.Run("disabling releases escaped holds on return", func(t *testing.T) {
+		p := newToggleableTestPool(t, 4, 1, true)
+		holder := p.mustGet(t, nil)
+		require.True(t, holder.Escape())
+		require.NoError(t, p.SetAdmissionEnabled(false))
+		assert.EqualValues(t, 1, p.AdmissionLongLaneInUse())
+		holder.Recycle()
+		assert.Zero(t, p.AdmissionLongLaneInUse())
+	})
 }
 
 func TestAdmissionGatesBorrowPaths(t *testing.T) {

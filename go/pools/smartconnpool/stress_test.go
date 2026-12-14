@@ -278,11 +278,14 @@ func TestAdmissionStress(t *testing.T) {
 		poolConfig PoolConfig
 		toggle     bool
 		close      bool
+		// toggleAdmission turns admission on and off between and during rounds.
+		toggleAdmission bool
 	}{
 		{name: "snake off"},
 		{name: "snake shadow", poolConfig: newMutableTestPoolConfig(loadshed.ModeShadow)},
 		{name: "snake enabled", poolConfig: newMutableTestPoolConfig(loadshed.ModeEnabled)},
 		{name: "snake toggling", poolConfig: newMutableTestPoolConfig(loadshed.ModeOff), toggle: true},
+		{name: "admission toggling", poolConfig: newMutableTestPoolConfig(loadshed.ModeEnabled), toggleAdmission: true},
 		{name: "pool close", close: true},
 	}
 
@@ -292,7 +295,7 @@ func TestAdmissionStress(t *testing.T) {
 				Capacity:   capacity,
 				PoolName:   "ConnPool",
 				PoolConfig: tt.poolConfig,
-				Admission:  AdmissionConfig{Enabled: true, Tokens: tokens, LongLane: longLane},
+				Admission:  AdmissionConfig{Enabled: true, Toggleable: tt.toggleAdmission, Tokens: tokens, LongLane: longLane},
 			}).Open(connect, nil)
 			t.Cleanup(pool.Close)
 
@@ -310,8 +313,17 @@ func TestAdmissionStress(t *testing.T) {
 				if tt.toggle {
 					tt.poolConfig.(*mutableTestPoolConfig).setMode(modes[round%len(modes)])
 				}
+				if tt.toggleAdmission {
+					require.NoError(t, pool.SetAdmissionEnabled(round%2 == 0))
+				}
 
 				var wg errgroup.Group
+				if tt.toggleAdmission && round%3 == 1 {
+					wg.Go(func() error {
+						runtime.Gosched()
+						return pool.SetAdmissionEnabled(round%2 != 0)
+					})
+				}
 				if round%4 == 1 {
 					wg.Go(func() error {
 						runtime.Gosched()

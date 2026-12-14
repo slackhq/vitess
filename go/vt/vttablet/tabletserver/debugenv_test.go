@@ -21,6 +21,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -163,9 +165,76 @@ func TestDebugEnvLoadshedParamsListed(t *testing.T) {
 		"LoadshedTxTarget",
 		"LoadshedTxInitialTarget",
 		"LoadshedTxIntervalRatio",
+		"LoadshedOltpReadAdmissionMode",
+		"LoadshedOltpReadAdmissionFixedTokens",
+		"LoadshedOltpReadAdmissionLongLane",
+		"LoadshedOltpReadAdmissionLongLaneMin",
 	} {
 		_, ok := names[want]
 		assert.Truef(t, ok, "getVars should list %s", want)
+	}
+}
+
+func TestDebugEnvOltpReadAdmission(t *testing.T) {
+	tsv := newDebugEnvTabletServer(t)
+	pool := tsv.qe.conns
+
+	assert.Equal(t, tabletenv.AdmissionModeOff, tsv.OltpReadAdmissionMode())
+	assert.False(t, pool.AdmissionEnabled())
+
+	postVar(t, tsv, "LoadshedOltpReadAdmissionFixedTokens", "4")
+	assert.Equal(t, int64(4), pool.AdmissionTokenLimit())
+	assert.Equal(t, 4, tsv.OltpReadAdmissionFixedTokens())
+
+	postVar(t, tsv, "LoadshedOltpReadAdmissionMode", "enabled")
+	assert.True(t, pool.AdmissionEnabled())
+	assert.Equal(t, tabletenv.AdmissionModeEnabled, tsv.OltpReadAdmissionMode())
+
+	postVar(t, tsv, "LoadshedOltpReadAdmissionLongLane", "0")
+	postVar(t, tsv, "LoadshedOltpReadAdmissionLongLaneMin", "3")
+	assert.Equal(t, 0, tsv.OltpReadAdmissionLongLane())
+	assert.Equal(t, 3, tsv.OltpReadAdmissionLongLaneMin())
+	assert.Equal(t, int64(3), pool.AdmissionLongLaneLimit())
+
+	postVar(t, tsv, "LoadshedOltpReadAdmissionLongLane", "2")
+	assert.Equal(t, int64(max(3, 2*runtime.GOMAXPROCS(0))), pool.AdmissionLongLaneLimit())
+
+	postVar(t, tsv, "LoadshedOltpReadAdmissionMode", "off")
+	assert.False(t, pool.AdmissionEnabled())
+	assert.Equal(t, tabletenv.AdmissionModeOff, tsv.OltpReadAdmissionMode())
+}
+
+func TestDebugEnvOltpReadAdmissionRejectsInvalidValues(t *testing.T) {
+	tsv := newDebugEnvTabletServer(t)
+	pool := tsv.qe.conns
+
+	// Enabling with no token limit is refused.
+	w := postVarResponse(tsv, "LoadshedOltpReadAdmissionMode", "enabled")
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.False(t, pool.AdmissionEnabled())
+
+	postVar(t, tsv, "LoadshedOltpReadAdmissionFixedTokens", "2")
+	postVar(t, tsv, "LoadshedOltpReadAdmissionLongLaneMin", "5")
+	longLane := pool.AdmissionLongLaneLimit()
+
+	for _, test := range []struct {
+		name  string
+		value string
+	}{
+		{name: "LoadshedOltpReadAdmissionMode", value: "shadow"},
+		{name: "LoadshedOltpReadAdmissionFixedTokens", value: "0"},
+		{name: "LoadshedOltpReadAdmissionFixedTokens", value: strconv.Itoa(tsv.Config().OltpReadPool.Size + 1)},
+		{name: "LoadshedOltpReadAdmissionFixedTokens", value: "x"},
+		{name: "LoadshedOltpReadAdmissionLongLane", value: "-1"},
+		{name: "LoadshedOltpReadAdmissionLongLaneMin", value: "-1"},
+		{name: "LoadshedOltpReadAdmissionLongLaneMin", value: "x"},
+	} {
+		w := postVarResponse(tsv, test.name, test.value)
+		assert.Equalf(t, http.StatusBadRequest, w.Code, "%s=%s", test.name, test.value)
+		assert.False(t, pool.AdmissionEnabled())
+		assert.Equal(t, int64(2), pool.AdmissionTokenLimit())
+		assert.Equal(t, longLane, pool.AdmissionLongLaneLimit())
+		assert.Equal(t, 5, tsv.OltpReadAdmissionLongLaneMin())
 	}
 }
 

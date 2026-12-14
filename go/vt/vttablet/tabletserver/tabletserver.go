@@ -25,9 +25,11 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -106,6 +108,10 @@ type TabletServer struct {
 
 	consolidatorWaiterCap       atomic.Int64
 	consolidatorWaiterCapDryRun atomic.Bool
+
+	// admissionMu guards the long-lane settings in config.LoadshedOltpReadAdmission,
+	// which /debug/env can change at runtime.
+	admissionMu sync.Mutex
 
 	// These are sub-components of TabletServer.
 	statelessql  *QueryList
@@ -2053,6 +2059,78 @@ func (tsv *TabletServer) SetTxPoolSize(ctx context.Context, val int) error {
 // TxPoolSize returns the tx pool size.
 func (tsv *TabletServer) TxPoolSize() int {
 	return tsv.te.txPool.scp.Capacity()
+}
+
+// SetOltpReadAdmissionMode turns OLTP read-pool admission on or off.
+func (tsv *TabletServer) SetOltpReadAdmissionMode(value string) error {
+	var mode tabletenv.AdmissionMode
+	if err := mode.Set(value); err != nil {
+		return err
+	}
+	return tsv.qe.conns.SetAdmissionEnabled(mode == tabletenv.AdmissionModeEnabled)
+}
+
+// OltpReadAdmissionMode returns whether OLTP read-pool admission is on.
+func (tsv *TabletServer) OltpReadAdmissionMode() tabletenv.AdmissionMode {
+	if tsv.qe.conns.AdmissionEnabled() {
+		return tabletenv.AdmissionModeEnabled
+	}
+	return tabletenv.AdmissionModeOff
+}
+
+// SetOltpReadAdmissionFixedTokens changes the OLTP read-pool token limit.
+func (tsv *TabletServer) SetOltpReadAdmissionFixedTokens(val int) error {
+	size := tsv.PoolSize()
+	if size == 0 {
+		// The pool is closed; it reopens at the configured size.
+		size = tsv.config.OltpReadPool.Size
+	}
+	if val <= 0 || val > size {
+		return fmt.Errorf("admission fixed tokens must be > 0 and <= the read pool size (%d)", size)
+	}
+	tsv.qe.conns.SetAdmissionTokenLimit(int64(val))
+	return nil
+}
+
+// OltpReadAdmissionFixedTokens returns the OLTP read-pool token limit.
+func (tsv *TabletServer) OltpReadAdmissionFixedTokens() int {
+	return int(tsv.qe.conns.AdmissionTokenLimit())
+}
+
+// SetOltpReadAdmissionLongLane changes the escaped OLTP reads allowed per CPU.
+func (tsv *TabletServer) SetOltpReadAdmissionLongLane(val int) error {
+	return tsv.updateAdmissionLongLane(val, func(cfg *tabletenv.AdmissionConfig) { cfg.LongLane = val })
+}
+
+// SetOltpReadAdmissionLongLaneMin changes the minimum escaped OLTP reads allowed.
+func (tsv *TabletServer) SetOltpReadAdmissionLongLaneMin(val int) error {
+	return tsv.updateAdmissionLongLane(val, func(cfg *tabletenv.AdmissionConfig) { cfg.LongLaneMin = val })
+}
+
+func (tsv *TabletServer) updateAdmissionLongLane(val int, update func(*tabletenv.AdmissionConfig)) error {
+	if val < 0 {
+		return fmt.Errorf("long-lane setting must be >= 0 (specified value: %d)", val)
+	}
+	tsv.admissionMu.Lock()
+	defer tsv.admissionMu.Unlock()
+	cfg := &tsv.config.LoadshedOltpReadAdmission
+	update(cfg)
+	tsv.qe.conns.SetAdmissionLongLane(int64(cfg.LongLaneLimit(runtime.GOMAXPROCS(0))))
+	return nil
+}
+
+// OltpReadAdmissionLongLane returns the escaped OLTP reads allowed per CPU.
+func (tsv *TabletServer) OltpReadAdmissionLongLane() int {
+	tsv.admissionMu.Lock()
+	defer tsv.admissionMu.Unlock()
+	return tsv.config.LoadshedOltpReadAdmission.LongLane
+}
+
+// OltpReadAdmissionLongLaneMin returns the minimum escaped OLTP reads allowed.
+func (tsv *TabletServer) OltpReadAdmissionLongLaneMin() int {
+	tsv.admissionMu.Lock()
+	defer tsv.admissionMu.Unlock()
+	return tsv.config.LoadshedOltpReadAdmission.LongLaneMin
 }
 
 func (tsv *TabletServer) SetReadPoolWaiterCap(val int) {

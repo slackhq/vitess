@@ -111,6 +111,18 @@ func handlePost(tsv *TabletServer, w http.ResponseWriter, r *http.Request) {
 		return nil
 	}
 
+	setIntValWithError := func(f func(int) error) error {
+		ival, err := strconv.Atoi(value)
+		if err == nil {
+			err = f(ival)
+		}
+		if err != nil {
+			return fmt.Errorf("invalid value for %v: %v", varname, err)
+		}
+		msg = fmt.Sprintf("Setting %v to: %v", varname, value)
+		return nil
+	}
+
 	setIntValCtx := func(f func(context.Context, int) error) error {
 		ival, err := strconv.Atoi(value)
 		if err == nil {
@@ -242,6 +254,14 @@ func handlePost(tsv *TabletServer, w http.ResponseWriter, r *http.Request) {
 		err = setDurationValWithError(loadshedConfig(tsv, varname).SetInitialTarget)
 	case "LoadshedOltpReadIntervalRatio", "LoadshedOlapReadIntervalRatio", "LoadshedTxIntervalRatio":
 		err = setFloat64ValWithError(loadshedConfig(tsv, varname).SetIntervalRatio)
+	case "LoadshedOltpReadAdmissionMode":
+		err = setStringVal(tsv.SetOltpReadAdmissionMode)
+	case "LoadshedOltpReadAdmissionFixedTokens":
+		err = setIntValWithError(tsv.SetOltpReadAdmissionFixedTokens)
+	case "LoadshedOltpReadAdmissionLongLane":
+		err = setIntValWithError(tsv.SetOltpReadAdmissionLongLane)
+	case "LoadshedOltpReadAdmissionLongLaneMin":
+		err = setIntValWithError(tsv.SetOltpReadAdmissionLongLaneMin)
 	case "TopoCellInfoCacheTTL":
 		err = setDurationVal(tsv.topoServer.SetCellInfoCacheTTL)
 	case "Consolidator":
@@ -300,6 +320,10 @@ func getVars(tsv *TabletServer) []envValue {
 		vars = addVar(vars, prefix+"IntervalRatio", cfg.IntervalRatioValue)
 	}
 	addLoadshedVars("LoadshedOltpRead", &tsv.Config().LoadshedOltpRead)
+	vars = addVar(vars, "LoadshedOltpReadAdmissionMode", tsv.OltpReadAdmissionMode)
+	vars = addVar(vars, "LoadshedOltpReadAdmissionFixedTokens", tsv.OltpReadAdmissionFixedTokens)
+	vars = addVar(vars, "LoadshedOltpReadAdmissionLongLane", tsv.OltpReadAdmissionLongLane)
+	vars = addVar(vars, "LoadshedOltpReadAdmissionLongLaneMin", tsv.OltpReadAdmissionLongLaneMin)
 	addLoadshedVars("LoadshedOlapRead", &tsv.Config().LoadshedOlapRead)
 	addLoadshedVars("LoadshedTx", &tsv.Config().LoadshedTx)
 	vars = addVar(vars, "TopoCellInfoCacheTTL", tsv.topoServer.CellInfoCacheTTL)

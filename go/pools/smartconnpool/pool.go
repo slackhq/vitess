@@ -248,9 +248,12 @@ func (pool *ConnPool[C]) open() {
 	// The expire worker takes care of removing from the waiter list any clients whose
 	// context has been cancelled.
 	pool.runWorker(closeChan, 100*time.Millisecond, func(now time.Time) bool {
-		if pool.admission != nil {
+		if pool.admissionOn() {
 			pool.checkStranded(now)
 			return true
+		}
+		if pool.admission != nil {
+			pool.admission.strandedSince = time.Time{}
 		}
 		if !pool.hasIdleConnection() {
 			return true
@@ -510,15 +513,17 @@ func (pool *ConnPool[C]) putHold(conn *Pooled[C], hold int32) {
 		}
 	}
 
-	if pool.admission != nil {
+	if pool.admissionOn() {
 		pool.returnAdmitted(conn, hold)
 		return
 	}
 	pool.tryReturnConn(conn)
+	// A hold taken before admission was turned off.
+	pool.releaseHold(hold)
 }
 
 func (pool *ConnPool[C]) tryReturnConn(conn *Pooled[C]) bool {
-	if pool.admission != nil {
+	if pool.admissionOn() {
 		pool.pushIdle(conn)
 		pool.admitWaiters()
 		return false
@@ -696,17 +701,18 @@ func (pool *ConnPool[C]) get(ctx context.Context, priority int) (*Pooled[C], err
 		conn *Pooled[C]
 		err  error
 	)
-	if pool.admission == nil || pool.admission.tryAcquire() {
+	hold, ok := pool.acquireHold()
+	if ok {
 		// best case: if there's a connection in the clean stack, return it right away
 		if conn := pool.pop(&pool.clean); conn != nil {
-			pool.markBorrowed(conn)
+			pool.markBorrowed(conn, hold)
 			return conn, nil
 		}
 
 		// check if we have enough capacity to open a brand-new connection to return
 		conn, err = pool.getNew(ctx)
 		if err != nil {
-			pool.releaseTokenIfAdmitted()
+			pool.releaseHold(hold)
 			return nil, err
 		}
 		// if we don't have capacity, try popping a connection from any of the setting stacks
@@ -714,7 +720,8 @@ func (pool *ConnPool[C]) get(ctx context.Context, priority int) (*Pooled[C], err
 			conn = pool.getFromSettingsStack(nil)
 		}
 		if conn == nil {
-			pool.releaseTokenIfAdmitted()
+			pool.releaseHold(hold)
+			hold = holdNone
 		}
 	}
 	// if there are no connections in the setting stacks and we've lent out connections
@@ -735,6 +742,10 @@ func (pool *ConnPool[C]) get(ctx context.Context, priority int) (*Pooled[C], err
 			return nil, ErrTimeout
 		}
 		pool.recordWaitDuration(start)
+		if conn != nil {
+			// whoever handed us the connection set what it holds
+			hold = conn.hold.Load()
+		}
 	}
 	// no connections available and no connections to wait for (pool is closed)
 	if conn == nil {
@@ -751,13 +762,14 @@ func (pool *ConnPool[C]) get(ctx context.Context, priority int) (*Pooled[C], err
 			err = pool.connReopen(ctx, conn, monotonicNow())
 			if err != nil {
 				pool.closedConn()
-				pool.releaseTokenIfAdmitted()
+				conn.hold.Store(holdNone)
+				pool.releaseHold(hold)
 				return nil, err
 			}
 		}
 	}
 
-	pool.markBorrowed(conn)
+	pool.markBorrowed(conn, hold)
 	return conn, nil
 }
 
@@ -769,7 +781,8 @@ func (pool *ConnPool[C]) getWithSetting(ctx context.Context, setting *Setting, p
 		conn *Pooled[C]
 		err  error
 	)
-	if pool.admission == nil || pool.admission.tryAcquire() {
+	hold, ok := pool.acquireHold()
+	if ok {
 		// best case: check if there's a connection in the setting stack where our Setting belongs
 		conn = pool.pop(&pool.settings[setting.bucket&stackMask])
 		// if there's connection with our setting, try popping a clean connection
@@ -780,7 +793,7 @@ func (pool *ConnPool[C]) getWithSetting(ctx context.Context, setting *Setting, p
 		if conn == nil {
 			conn, err = pool.getNew(ctx)
 			if err != nil {
-				pool.releaseTokenIfAdmitted()
+				pool.releaseHold(hold)
 				return nil, err
 			}
 		}
@@ -790,7 +803,8 @@ func (pool *ConnPool[C]) getWithSetting(ctx context.Context, setting *Setting, p
 			conn = pool.getFromSettingsStack(setting)
 		}
 		if conn == nil {
-			pool.releaseTokenIfAdmitted()
+			pool.releaseHold(hold)
+			hold = holdNone
 		}
 	}
 	// no connections anywhere in the pool; if we've lent out connections to other clients
@@ -811,6 +825,10 @@ func (pool *ConnPool[C]) getWithSetting(ctx context.Context, setting *Setting, p
 			return nil, ErrTimeout
 		}
 		pool.recordWaitDuration(start)
+		if conn != nil {
+			// whoever handed us the connection set what it holds
+			hold = conn.hold.Load()
+		}
 	}
 	// no connections available and no connections to wait for (pool is closed)
 	if conn == nil {
@@ -830,7 +848,8 @@ func (pool *ConnPool[C]) getWithSetting(ctx context.Context, setting *Setting, p
 				err = pool.connReopen(ctx, conn, monotonicNow())
 				if err != nil {
 					pool.closedConn()
-					pool.releaseTokenIfAdmitted()
+					conn.hold.Store(holdNone)
+					pool.releaseHold(hold)
 					return nil, err
 				}
 			}
@@ -840,12 +859,13 @@ func (pool *ConnPool[C]) getWithSetting(ctx context.Context, setting *Setting, p
 		if err := conn.Conn.ApplySetting(ctx, setting); err != nil {
 			conn.Close()
 			pool.closedConn()
-			pool.releaseTokenIfAdmitted()
+			conn.hold.Store(holdNone)
+			pool.releaseHold(hold)
 			return nil, err
 		}
 	}
 
-	pool.markBorrowed(conn)
+	pool.markBorrowed(conn, hold)
 	return conn, nil
 }
 
@@ -1075,6 +1095,12 @@ func (pool *ConnPool[C]) RegisterStats(stats *servenv.Exporter, name string) {
 	if pool.admission == nil {
 		return
 	}
+	stats.NewGaugeFunc(name+"AdmissionEnabled", "Whether tablet server conn pool admission is on (1) or off (0)", func() int64 {
+		if pool.AdmissionEnabled() {
+			return 1
+		}
+		return 0
+	})
 	stats.NewGaugeFunc(name+"AdmissionTokenLimit", "Tablet server conn pool admission token limit", func() int64 {
 		return pool.AdmissionTokenLimit()
 	})

@@ -74,14 +74,15 @@ func (c loadshedPoolConfig) LoadshedConfig(poolName string) loadshed.SnakeConfig
 
 func admissionConfig(env tabletenv.Env, poolName string) smartconnpool.AdmissionConfig {
 	config := env.Config()
-	if config == nil || poolName != "ConnPool" || !config.LoadshedOltpReadAdmission.IsEnabled() {
+	if config == nil || poolName != "ConnPool" {
 		return smartconnpool.AdmissionConfig{}
 	}
 	admission := config.LoadshedOltpReadAdmission
 	return smartconnpool.AdmissionConfig{
-		Enabled:  true,
-		Tokens:   int64(admission.FixedTokens),
-		LongLane: int64(admission.LongLaneLimit(runtime.GOMAXPROCS(0))),
+		Enabled:    admission.IsEnabled(),
+		Toggleable: true,
+		Tokens:     int64(admission.FixedTokens),
+		LongLane:   int64(admission.LongLaneLimit(runtime.GOMAXPROCS(0))),
 	}
 }
 
