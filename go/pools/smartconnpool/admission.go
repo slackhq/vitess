@@ -49,6 +49,12 @@ type AdmissionConfig struct {
 	MeanSeed time.Duration
 	// EscapeBackstop refuses escapes while the host's runnable threads are at
 	// least EscapeBackstop times GOMAXPROCS. 0 turns the backstop off.
+	// /proc/loadavg counts runnable threads on the whole host, not in this
+	// process's cgroup, while GOMAXPROCS follows the cgroup CPU limit, so in a
+	// CPU-limited container on a larger host the backstop refuses more escapes
+	// than the container's own load warrants. Tablets run vttablet directly on
+	// their hosts, where the two agree. GOMAXPROCS is read when the pool is
+	// created, when admission is enabled, and when the backstop is set.
 	EscapeBackstop float64
 	// Runnable returns the host's runnable thread count, or false when it
 	// can't be read. nil reads it from /proc/loadavg.
@@ -140,6 +146,9 @@ func (pool *ConnPool[C]) SetAdmissionEnabled(enabled bool) error {
 	if enabled && a.limit.Load() == 0 {
 		return errors.New("admission token limit must be > 0 to enable admission")
 	}
+	if enabled {
+		a.stall.refreshProcs()
+	}
 	a.enabled.Store(enabled)
 	pool.admitWaiters()
 	return nil
@@ -221,17 +230,19 @@ func (pool *ConnPool[C]) SetAdmissionLongLane(limit int64) {
 // with StartStallTimer, which escapes the connection from its own goroutine
 // only until the borrower's StopStallTimer returns.
 func (dbc *Pooled[C]) Escape() bool {
-	if dbc.escape() != escapeOK {
+	pool := dbc.pool
+	if dbc.escape(pool) != escapeOK {
 		return false
 	}
-	dbc.pool.admitWaiters()
+	pool.admitWaiters()
 	return true
 }
 
-// escape is Escape without serving the waiters the freed token can admit. It
-// returns escapeOK, or the reason it refused.
-func (dbc *Pooled[C]) escape() escapeResult {
-	pool := dbc.pool
+// escape is Escape from pool, the pool dbc was borrowed from, without serving
+// the waiters the freed token can admit. It returns escapeOK, or the reason it
+// refused. The stall timer passes the pool it captured when it was armed, so
+// it never reads dbc.pool, which Taint clears.
+func (dbc *Pooled[C]) escape(pool *ConnPool[C]) escapeResult {
 	if pool == nil || !pool.admissionOn() {
 		return refusedAdmissionOff
 	}

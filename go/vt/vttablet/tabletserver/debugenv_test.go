@@ -236,8 +236,13 @@ func TestDebugEnvOltpReadAdmissionRejectsInvalidValues(t *testing.T) {
 		{name: "LoadshedOltpReadAdmissionStallMultiple", value: "-1"},
 		{name: "LoadshedOltpReadAdmissionStallMultiple", value: "NaN"},
 		{name: "LoadshedOltpReadAdmissionStallMultiple", value: "x"},
+		{name: "LoadshedOltpReadAdmissionStallMultiple", value: "Inf"},
+		{name: "LoadshedOltpReadAdmissionStallMultiple", value: "+Inf"},
+		{name: "LoadshedOltpReadAdmissionStallMultiple", value: "1e400"},
 		{name: "LoadshedOltpReadAdmissionEscapeBackstop", value: "-0.5"},
 		{name: "LoadshedOltpReadAdmissionEscapeBackstop", value: "NaN"},
+		{name: "LoadshedOltpReadAdmissionEscapeBackstop", value: "Inf"},
+		{name: "LoadshedOltpReadAdmissionEscapeBackstop", value: "-Inf"},
 		{name: "LoadshedOltpReadAdmissionEscapeBackstop", value: "x"},
 	} {
 		w := postVarResponse(tsv, test.name, test.value)

@@ -17,6 +17,7 @@ limitations under the License.
 package smartconnpool
 
 import (
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -106,22 +107,88 @@ func TestAdmissionStallTimer(t *testing.T) {
 		require.True(t, conn.StartStallTimer())
 		s, stale := conn.stall, conn.stall.gen
 		conn.StopStallTimer()
-		conn.stalled(s, stale)
+		conn.stalled(p.ConnPool, s, stale)
 		assert.Equal(t, holdToken, conn.hold.Load(), "the callback lost the race with StopStallTimer")
 		conn.Recycle()
 
 		again := p.mustGet(t, nil)
 		require.Same(t, conn, again)
 		require.True(t, again.StartStallTimer())
-		again.stalled(s, stale)
+		again.stalled(p.ConnPool, s, stale)
 		assert.Equal(t, holdToken, again.hold.Load(), "a callback from an earlier borrow does not escape the new one")
 		assert.Zero(t, p.AdmissionStallTimerFires())
-		again.stalled(s, s.gen)
+		again.stalled(p.ConnPool, s, s.gen)
 		assert.Equal(t, holdEscaped, again.hold.Load())
 		again.StopStallTimer()
 		assert.EqualValues(t, 1, p.AdmissionEscapes())
 		assert.EqualValues(t, 1, p.AdmissionStallTimerFires())
 		again.Recycle()
+	})
+
+	t.Run("a callback that runs after Taint does not touch the connection", func(t *testing.T) {
+		p := newStallTestPool(t, 1, 1, 1, time.Hour, nil)
+		conn := p.mustGet(t, nil)
+		require.True(t, conn.StartStallTimer())
+		s, gen := conn.stall, conn.stall.gen
+		conn.StopStallTimer()
+		conn.Taint()
+		require.Nil(t, conn.pool)
+		// The callback fired before StopStallTimer and only got to run now.
+		assert.NotPanics(t, func() { conn.stalled(p.ConnPool, s, gen) })
+		assert.Zero(t, p.AdmissionStallTimerFires())
+		assert.Zero(t, p.AdmissionEscapes())
+		assert.Zero(t, p.AdmissionTokensInUse())
+		assert.Zero(t, p.AdmissionLongLaneInUse())
+	})
+
+	t.Run("timers firing while the borrower stops and taints", func(t *testing.T) {
+		p := newStallTestPool(t, 2, 1, 1, time.Microsecond, nil)
+		var escaped int64
+		for i := range 500 {
+			conn := p.mustGet(t, nil)
+			require.True(t, conn.StartStallTimer())
+			if i%2 == 0 {
+				runtime.Gosched()
+			}
+			conn.StopStallTimer()
+			if conn.hold.Load() == holdEscaped {
+				escaped++
+			}
+			conn.Taint()
+		}
+		assert.Equal(t, escaped, p.AdmissionEscapes())
+		assert.Zero(t, p.AdmissionTokensInUse())
+		assert.Zero(t, p.AdmissionLongLaneInUse())
+	})
+
+	t.Run("an overflowing deadline is clamped", func(t *testing.T) {
+		p := newStallTestPool(t, 1, 1, 1, time.Hour, nil)
+		p.SetAdmissionStallMultiple(math.MaxFloat64)
+		assert.Equal(t, math.MaxFloat64, p.AdmissionStallMultiple())
+		assert.Equal(t, maxStallDeadline, p.admission.stall.deadline())
+		p.SetAdmissionStallMultiple(float64(math.MaxInt64) / float64(time.Hour) * 2)
+		assert.Equal(t, maxStallDeadline, p.admission.stall.deadline())
+
+		conn := p.mustGet(t, nil)
+		require.True(t, conn.StartStallTimer(), "a clamped deadline still arms")
+		conn.StopStallTimer()
+		assert.Zero(t, p.AdmissionStallTimerFires())
+		conn.Recycle()
+
+		p.SetAdmissionStallMultiple(2)
+		p.admission.stall.meanNs.Store(math.Float64bits(0))
+		assert.Zero(t, p.admission.stall.deadline())
+	})
+
+	t.Run("ignores an infinite multiple or backstop", func(t *testing.T) {
+		p := newStallTestPool(t, 1, 1, 1, time.Hour, nil)
+		p.SetAdmissionEscapeBackstop(3)
+		p.SetAdmissionStallMultiple(math.Inf(1))
+		p.SetAdmissionStallMultiple(math.Inf(-1))
+		assert.Equal(t, 2.0, p.AdmissionStallMultiple())
+		p.SetAdmissionEscapeBackstop(math.Inf(1))
+		p.SetAdmissionEscapeBackstop(math.NaN())
+		assert.Equal(t, 3.0, p.AdmissionEscapeBackstop())
 	})
 
 	t.Run("re-arms after the long lane refuses", func(t *testing.T) {
@@ -193,7 +260,7 @@ func TestAdmissionStallTimer(t *testing.T) {
 		assert.Equal(t, 2.5, p.AdmissionEscapeBackstop(), "a negative backstop is ignored")
 
 		second := p.mustGet(t, nil)
-		assert.Equal(t, refusedBackstop, second.escape())
+		assert.Equal(t, refusedBackstop, second.escape(p.ConnPool))
 		assert.False(t, second.Escape())
 		readable.Store(false)
 		require.True(t, second.Escape(), "an unreadable runnable count is not over the backstop")
@@ -205,6 +272,24 @@ func TestAdmissionStallTimer(t *testing.T) {
 		first.Recycle()
 		second.Recycle()
 		third.Recycle()
+	})
+
+	t.Run("backstop reads GOMAXPROCS when set, not per escape", func(t *testing.T) {
+		procs := runtime.GOMAXPROCS(0)
+		var runnable atomic.Int64
+		p := newStallTestPool(t, 1, 1, 1, time.Hour, func() (int64, bool) {
+			return runnable.Load(), true
+		})
+		st := &p.admission.stall
+		p.SetAdmissionEscapeBackstop(1)
+		runnable.Store(int64(procs))
+		assert.True(t, st.overBackstop())
+
+		runtime.GOMAXPROCS(procs + 1)
+		t.Cleanup(func() { runtime.GOMAXPROCS(procs) })
+		assert.True(t, st.overBackstop(), "GOMAXPROCS is cached")
+		p.SetAdmissionEscapeBackstop(1)
+		assert.False(t, st.overBackstop(), "setting the backstop reads GOMAXPROCS again")
 	})
 
 	t.Run("refuses while admission is off and re-arms", func(t *testing.T) {
@@ -240,7 +325,7 @@ func TestAdmissionStallTimer(t *testing.T) {
 		s, gen := conn.stall, conn.stall.gen
 		p.SetAdmissionStallTimer(false)
 		assert.False(t, p.AdmissionStallTimer())
-		conn.stalled(s, gen)
+		conn.stalled(p.ConnPool, s, gen)
 		assert.Equal(t, holdToken, conn.hold.Load())
 		assert.False(t, s.armed)
 		assert.Zero(t, p.AdmissionStallTimerFires())
@@ -317,17 +402,31 @@ func TestAdmissionCalmMean(t *testing.T) {
 		s := newState(tau)
 		assert.Equal(t, float64(10*time.Millisecond), mean(s), "seed")
 
-		sampleAfter(s, tau, 110*time.Millisecond)
-		want := 10e6 + (1-math.Exp(-1))*100e6
+		sampleAfter(s, tau/20, 110*time.Millisecond)
+		want := 10e6 + (1-math.Exp(-0.05))*100e6
 		assert.InDelta(t, want, mean(s), 1e5)
 
 		before := mean(s)
 		s.sample(time.Second)
 		assert.InDelta(t, before, mean(s), 1e5, "a sample right after another barely moves the mean")
 
+		before = mean(s)
 		sampleAfter(s, 100*tau, 50*time.Millisecond)
-		assert.InDelta(t, 50e6, mean(s), 1e3, "a sample long after the last one replaces the mean")
+		assert.InDelta(t, before+maxSampleWeight*(50e6-before), mean(s), 1e3, "a sample long after the last one moves the mean by at most maxSampleWeight")
 		assert.EqualValues(t, 3, s.samples.Load())
+	})
+
+	t.Run("caps the weight of one sample", func(t *testing.T) {
+		for _, dt := range []time.Duration{tau / 2, tau, 1000 * tau, 24 * time.Hour} {
+			s := newState(tau)
+			sampleAfter(s, dt, 1010*time.Millisecond)
+			assert.InDelta(t, 10e6+maxSampleWeight*1000e6, mean(s), 1e3, "dt %v", dt)
+		}
+		s := newState(tau)
+		for range 3 {
+			sampleAfter(s, time.Hour, 1010*time.Millisecond)
+		}
+		assert.InDelta(t, 1010e6-math.Pow(1-maxSampleWeight, 3)*1000e6, mean(s), 1e3, "each sample moves the mean a capped step")
 	})
 
 	t.Run("no decay takes the latest sample", func(t *testing.T) {
@@ -339,32 +438,52 @@ func TestAdmissionCalmMean(t *testing.T) {
 	})
 
 	t.Run("samples only token holders while calm", func(t *testing.T) {
-		p := newStallTestPool(t, 4, 3, 2, 10*time.Millisecond, nil)
+		p := newStallTestPool(t, 4, 2, 2, 10*time.Millisecond, nil)
 		p.admission.stall.epoch = time.Now().Add(-time.Hour)
 		assert.Equal(t, 10*time.Millisecond, p.AdmissionCalmMean())
 
 		first := p.mustGet(t, nil)
 		first.RecordQueryTime(70 * time.Millisecond)
 		assert.EqualValues(t, 1, p.AdmissionCalmSamples())
-		assert.InDelta(t, float64(70*time.Millisecond), float64(p.AdmissionCalmMean()), 1e3, "the first sample after a long calm-free hour replaces the seed")
+		assert.InDelta(t, float64(16*time.Millisecond), float64(p.AdmissionCalmMean()), 1e3, "the first sample after a long calm-free hour moves the seed a capped step")
 		calm := p.AdmissionCalmMean()
 
 		second := p.mustGet(t, nil)
+		first.RecordQueryTime(time.Second)
+		assert.EqualValues(t, 2, p.AdmissionCalmSamples(), "every token is in use, but the one other query is below the limit")
+
+		require.True(t, second.Escape())
+		second.RecordQueryTime(time.Second)
+		assert.EqualValues(t, 2, p.AdmissionCalmSamples(), "an escaped query isn't sampled")
+		first.RecordQueryTime(time.Second)
+		assert.EqualValues(t, 3, p.AdmissionCalmSamples(), "an escaped query counts as one other in flight")
+
 		third := p.mustGet(t, nil)
 		first.RecordQueryTime(time.Second)
-		assert.EqualValues(t, 1, p.AdmissionCalmSamples(), "every token is in use")
-
-		require.True(t, third.Escape())
 		third.RecordQueryTime(time.Second)
-		first.RecordQueryTime(time.Second)
-		assert.EqualValues(t, 1, p.AdmissionCalmSamples(), "an escaped query counts as in flight and isn't sampled")
+		assert.EqualValues(t, 3, p.AdmissionCalmSamples(), "the other queries in flight fill the token limit")
 
 		third.Recycle()
-		first.RecordQueryTime(time.Second)
-		assert.EqualValues(t, 2, p.AdmissionCalmSamples())
+		first.RecordQuerySince(time.Now().Add(-time.Second))
+		assert.EqualValues(t, 4, p.AdmissionCalmSamples())
 		assert.Greater(t, p.AdmissionCalmMean(), calm)
 		second.Recycle()
 		first.Recycle()
+	})
+
+	t.Run("a token limit of 1 samples its only query", func(t *testing.T) {
+		p := newStallTestPool(t, 2, 1, 1, 10*time.Millisecond, nil)
+		conn := p.mustGet(t, nil)
+		conn.RecordQueryTime(time.Second)
+		conn.RecordQuerySince(time.Now())
+		assert.EqualValues(t, 2, p.AdmissionCalmSamples())
+
+		require.True(t, conn.Escape())
+		other := p.mustGet(t, nil)
+		other.RecordQueryTime(time.Second)
+		assert.EqualValues(t, 2, p.AdmissionCalmSamples(), "the escaped query fills the token limit")
+		other.Recycle()
+		conn.Recycle()
 	})
 
 	t.Run("does not sample while borrowers wait", func(t *testing.T) {
@@ -386,6 +505,25 @@ func TestAdmissionCalmMean(t *testing.T) {
 		assert.Zero(t, p.AdmissionCalmSamples())
 		conn.Recycle()
 	})
+}
+
+// fakeLoadavgFile serves content until *err is set.
+type fakeLoadavgFile struct {
+	content string
+	err     *error
+	closed  bool
+}
+
+func (f *fakeLoadavgFile) ReadAt(b []byte, off int64) (int, error) {
+	if *f.err != nil {
+		return 0, *f.err
+	}
+	return copy(b, f.content[off:]), io.EOF
+}
+
+func (f *fakeLoadavgFile) Close() error {
+	f.closed = true
+	return nil
 }
 
 func TestLoadavgReader(t *testing.T) {
@@ -436,6 +574,60 @@ func TestLoadavgReader(t *testing.T) {
 		r.readAt.Store(1)
 		_, ok = r.runnable()
 		assert.False(t, ok)
+	})
+
+	t.Run("retries the open and reopens after a read error", func(t *testing.T) {
+		var opens int
+		var openErr, readErr error
+		var files []*fakeLoadavgFile
+		r := newLoadavgReader("loadavg")
+		r.epoch = time.Now().Add(-time.Hour)
+		r.reopenAfter = time.Hour
+		r.open = func(path string) (loadavgFile, error) {
+			opens++
+			if openErr != nil {
+				return nil, openErr
+			}
+			f := &fakeLoadavgFile{content: "1.00 1.00 1.00 5/100 1\n", err: &readErr}
+			files = append(files, f)
+			return f, nil
+		}
+		read := func() (int64, bool) {
+			r.readAt.Store(1)
+			return r.runnable()
+		}
+
+		openErr = os.ErrNotExist
+		_, ok := read()
+		assert.False(t, ok)
+		_, ok = read()
+		assert.False(t, ok)
+		assert.Equal(t, 1, opens, "a failed open isn't retried until the backoff passes")
+
+		openErr = nil
+		r.openAt = 0
+		v, ok := read()
+		require.True(t, ok, "the open is retried once the backoff passes")
+		assert.EqualValues(t, 5, v)
+		assert.Equal(t, 2, opens)
+		read()
+		assert.Equal(t, 2, opens, "the file is kept open")
+
+		readErr = os.ErrClosed
+		_, ok = read()
+		assert.False(t, ok)
+		assert.True(t, files[0].closed, "a read error closes the file")
+		readErr = nil
+		_, ok = read()
+		assert.False(t, ok, "the reopen waits for the backoff")
+		assert.Equal(t, 2, opens)
+
+		r.openAt = 0
+		v, ok = read()
+		require.True(t, ok)
+		assert.EqualValues(t, 5, v)
+		assert.Equal(t, 3, opens, "the file is reopened after a read error")
+		assert.False(t, files[1].closed)
 	})
 
 	t.Run("host", func(t *testing.T) {

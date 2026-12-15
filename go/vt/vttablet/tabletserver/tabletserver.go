@@ -2190,8 +2190,8 @@ func (tsv *TabletServer) OltpReadAdmissionStallTimer() string {
 // SetOltpReadAdmissionStallMultiple changes how many calm means an OLTP read
 // runs before its stall timer fires.
 func (tsv *TabletServer) SetOltpReadAdmissionStallMultiple(val float64) error {
-	if !(val > 0) {
-		return fmt.Errorf("stall multiple must be > 0 (specified value: %v)", val)
+	if !(val > 0) || math.IsInf(val, 0) {
+		return fmt.Errorf("stall multiple must be > 0 and finite (specified value: %v)", val)
 	}
 	tsv.admissionMu.Lock()
 	defer tsv.admissionMu.Unlock()
@@ -2208,8 +2208,8 @@ func (tsv *TabletServer) OltpReadAdmissionStallMultiple() float64 {
 // SetOltpReadAdmissionEscapeBackstop changes the runnable threads per
 // GOMAXPROCS at which OLTP read escapes are refused. 0 turns it off.
 func (tsv *TabletServer) SetOltpReadAdmissionEscapeBackstop(val float64) error {
-	if !(val >= 0) {
-		return fmt.Errorf("escape backstop must be >= 0 (specified value: %v)", val)
+	if !(val >= 0) || math.IsInf(val, 0) {
+		return fmt.Errorf("escape backstop must be >= 0 and finite (specified value: %v)", val)
 	}
 	tsv.admissionMu.Lock()
 	defer tsv.admissionMu.Unlock()

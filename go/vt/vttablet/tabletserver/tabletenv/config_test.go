@@ -641,6 +641,18 @@ func TestAdmissionFlags(t *testing.T) {
 	assert.True(t, currentConfig.LoadshedOltpReadAdmission.IsEnabled())
 	assert.Equal(t, 5, currentConfig.LoadshedOltpReadAdmission.LongLaneLimit(2))
 	assert.Equal(t, 8, currentConfig.LoadshedOltpReadAdmission.LongLaneLimit(4))
+
+	currentConfig.OltpReadPool.Size = 16
+	require.NoError(t, currentConfig.Verify())
+	for flag, value := range map[string]string{
+		"loadshed-oltp-read-admission-stall-multiple":  "+Inf",
+		"loadshed-oltp-read-admission-escape-backstop": "Inf",
+	} {
+		before := currentConfig.LoadshedOltpReadAdmission
+		require.NoError(t, fs.Set(flag, value), "pflag parses %s", value)
+		assert.ErrorContains(t, currentConfig.Verify(), flag+" must be", "%s=%s", flag, value)
+		currentConfig.LoadshedOltpReadAdmission = before
+	}
 }
 
 func TestVerifyAdmissionConfig(t *testing.T) {
@@ -664,9 +676,13 @@ func TestVerifyAdmissionConfig(t *testing.T) {
 		{name: "zero stall multiple", modify: func(c *AdmissionConfig) { c.StallMultiple = 0 }, err: "stall-multiple must be > 0"},
 		{name: "negative stall multiple", modify: func(c *AdmissionConfig) { c.StallMultiple = -1 }, err: "stall-multiple must be > 0"},
 		{name: "NaN stall multiple", modify: func(c *AdmissionConfig) { c.StallMultiple = math.NaN() }, err: "stall-multiple must be > 0"},
+		{name: "infinite stall multiple", modify: func(c *AdmissionConfig) { c.StallMultiple = math.Inf(1) }, err: "stall-multiple must be > 0 and finite"},
+		{name: "huge stall multiple", modify: func(c *AdmissionConfig) { c.StallMultiple = math.MaxFloat64 }},
 		{name: "zero mean decay", modify: func(c *AdmissionConfig) { c.MeanDecay = 0 }, err: "mean-decay must be > 0"},
 		{name: "zero mean seed", modify: func(c *AdmissionConfig) { c.MeanSeed = 0 }, err: "mean-seed must be > 0"},
 		{name: "negative escape backstop", modify: func(c *AdmissionConfig) { c.EscapeBackstop = -1 }, err: "escape-backstop must be >= 0"},
+		{name: "NaN escape backstop", modify: func(c *AdmissionConfig) { c.EscapeBackstop = math.NaN() }, err: "escape-backstop must be >= 0 and finite"},
+		{name: "infinite escape backstop", modify: func(c *AdmissionConfig) { c.EscapeBackstop = math.Inf(1) }, err: "escape-backstop must be >= 0 and finite"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

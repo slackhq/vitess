@@ -157,6 +157,99 @@ func TestStallTimerSkipsSettings(t *testing.T) {
 	assert.EqualValues(t, 1, pool.AdmissionTokensInUse())
 }
 
+func TestStallTimerKilledWhileArmed(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		// mean is the calm mean seed; the stall timer fires after twice it.
+		mean    time.Duration
+		escaped bool
+	}{
+		{name: "before the timer fires", mean: 100 * time.Millisecond},
+		{name: "after the timer escaped it", mean: time.Millisecond, escaped: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			db := fakesqldb.New(t)
+			defer db.Close()
+			pool := newStallTestPool(t, db, "ConnPool", 2, 1, func(c *tabletenv.AdmissionConfig) {
+				c.MeanSeed = tt.mean
+			})
+			defer pool.Close()
+
+			db.AddQuery("slow", &sqltypes.Result{})
+			db.AddQueryPattern(`kill query \d+`, &sqltypes.Result{})
+			started := make(chan struct{})
+			release := make(chan struct{})
+			db.SetBeforeFunc("slow", func() {
+				close(started)
+				<-release
+			})
+
+			conn, err := pool.Get(t.Context(), nil)
+			require.NoError(t, err)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := conn.Conn.Exec(ctx, "slow", 1, false)
+				done <- err
+			}()
+			<-started
+			if tt.escaped {
+				require.Eventually(t, func() bool { return pool.AdmissionEscapes() == 1 }, 5*time.Second, time.Millisecond)
+				assert.EqualValues(t, 1, pool.AdmissionLongLaneInUse())
+			} else {
+				assert.Zero(t, pool.AdmissionStallTimerFires())
+				assert.EqualValues(t, 1, pool.AdmissionTokensInUse())
+			}
+			// Once cancel returns, the query's kill has started, and the query
+			// returns its error whenever it finishes.
+			cancel()
+			close(release)
+			require.ErrorContains(t, <-done, "Query execution was interrupted")
+
+			fires, escapes := pool.AdmissionStallTimerFires(), pool.AdmissionEscapes()
+			conn.Recycle()
+			assert.Never(t, func() bool {
+				return pool.AdmissionStallTimerFires() != fires || pool.AdmissionEscapes() != escapes
+			}, 4*tt.mean+50*time.Millisecond, time.Millisecond, "the timer was stopped before the connection was recycled")
+			if tt.escaped {
+				assert.EqualValues(t, 1, escapes)
+			} else {
+				assert.Zero(t, fires)
+				assert.Zero(t, escapes)
+			}
+			assert.Zero(t, pool.AdmissionCalmSamples(), "a killed query isn't sampled")
+			assert.Zero(t, pool.AdmissionTokensInUse())
+			assert.Zero(t, pool.AdmissionLongLaneInUse())
+			assert.Zero(t, pool.InUse())
+		})
+	}
+}
+
+func TestStallTimerStoppedWhenStreamPanics(t *testing.T) {
+	db := fakesqldb.New(t)
+	defer db.Close()
+	pool := newStallTestPool(t, db, "ConnPool", 2, 1, func(c *tabletenv.AdmissionConfig) {
+		c.MeanSeed = 20 * time.Millisecond
+	})
+	defer pool.Close()
+	db.AddQuery("stream", sqltypes.MakeTestResult(sqltypes.MakeTestFields("id", "int64"), "1"))
+
+	conn, err := pool.Get(t.Context(), nil)
+	require.NoError(t, err)
+	assert.PanicsWithValue(t, "callback", func() {
+		_ = conn.Conn.Stream(context.Background(), "stream", func(*sqltypes.Result) error { panic("callback") },
+			func() *sqltypes.Result { return &sqltypes.Result{} }, 1024, querypb.ExecuteOptions_ALL)
+	})
+	assert.EqualValues(t, 1, pool.AdmissionTokensInUse())
+	assert.Never(t, func() bool { return pool.AdmissionStallTimerFires() > 0 }, 100*time.Millisecond, time.Millisecond,
+		"the timer was stopped when the stream panicked")
+	conn.Close()
+	conn.Recycle()
+	assert.Zero(t, pool.AdmissionTokensInUse())
+	assert.Zero(t, pool.AdmissionLongLaneInUse())
+}
+
 func TestStallTimerOnlyOnOltpReadPool(t *testing.T) {
 	db := fakesqldb.New(t)
 	defer db.Close()

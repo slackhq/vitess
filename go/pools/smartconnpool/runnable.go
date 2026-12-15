@@ -17,43 +17,70 @@ limitations under the License.
 package smartconnpool
 
 import (
+	"io"
 	"os"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
-// runnableCacheFor is how long a runnable thread count read from
-// /proc/loadavg is reused.
-const runnableCacheFor = 100 * time.Microsecond
+const (
+	// runnableCacheFor is how long a runnable thread count read from
+	// /proc/loadavg is reused.
+	runnableCacheFor = 100 * time.Microsecond
+	// loadavgReopenAfter is how long after a failed open, or a read error
+	// that closed the file, /proc/loadavg is opened again.
+	loadavgReopenAfter = time.Second
+)
 
 var procLoadavg = newLoadavgReader("/proc/loadavg")
 
 // hostRunnable returns the host's runnable thread count, or false when
-// /proc/loadavg can't be read.
+// /proc/loadavg can't be read. The count is host-wide, not limited to this
+// process's cgroup.
 func hostRunnable() (int64, bool) {
 	return procLoadavg.runnable()
 }
 
+// loadavgFile is the part of an open /proc/loadavg the reader uses.
+type loadavgFile interface {
+	io.ReaderAt
+	io.Closer
+}
+
 // loadavgReader reads the runnable thread count, the numerator of the fourth
-// field of a /proc/loadavg file, through a file it keeps open.
+// field of a /proc/loadavg file, through a file it keeps open. When the file
+// can't be opened or read, it tries opening it again at most once every
+// reopenAfter.
 type loadavgReader struct {
-	path  string
-	epoch time.Time
+	path        string
+	epoch       time.Time
+	open        func(path string) (loadavgFile, error)
+	reopenAfter time.Duration
 
 	// readAt is when value was read, in ns since epoch plus 1; 0 means never.
 	readAt atomic.Int64
 	// value is the runnable thread count, or -1 when it can't be read.
 	value atomic.Int64
 
-	mu         sync.Mutex
-	file       *os.File
-	openFailed bool
-	buf        [128]byte
+	mu   sync.Mutex
+	file loadavgFile
+	// openAt is the earliest time, in readAt's units, the file may be opened.
+	openAt int64
+	buf    [128]byte
 }
 
 func newLoadavgReader(path string) *loadavgReader {
-	return &loadavgReader{path: path, epoch: time.Now()}
+	return &loadavgReader{
+		path:        path,
+		epoch:       time.Now(),
+		open:        openLoadavg,
+		reopenAfter: loadavgReopenAfter,
+	}
+}
+
+func openLoadavg(path string) (loadavgFile, error) {
+	return os.Open(path)
 }
 
 func (r *loadavgReader) runnable() (int64, bool) {
@@ -66,7 +93,7 @@ func (r *loadavgReader) runnable() (int64, bool) {
 	if v, ok := r.cached(now); ok {
 		return v, v >= 0
 	}
-	v := r.read()
+	v := r.read(now)
 	r.value.Store(v)
 	r.readAt.Store(now)
 	return v, v >= 0
@@ -80,21 +107,26 @@ func (r *loadavgReader) cached(now int64) (int64, bool) {
 	return r.value.Load(), true
 }
 
-// read reads the file again. It runs under mu.
-func (r *loadavgReader) read() int64 {
+// read reads the file again, opening it first when it isn't open and the
+// reopen backoff has passed. A read error closes the file, so a later read
+// opens it again. It runs under mu.
+func (r *loadavgReader) read(now int64) int64 {
 	if r.file == nil {
-		if r.openFailed {
+		if now < r.openAt {
 			return -1
 		}
-		f, err := os.Open(r.path)
+		f, err := r.open(r.path)
 		if err != nil {
-			r.openFailed = true
+			r.openAt = now + int64(r.reopenAfter)
 			return -1
 		}
 		r.file = f
 	}
 	n, err := r.file.ReadAt(r.buf[:], 0)
 	if n == 0 && err != nil {
+		r.file.Close()
+		r.file = nil
+		r.openAt = now + int64(r.reopenAfter)
 		return -1
 	}
 	v, ok := parseLoadavgRunnable(r.buf[:n])

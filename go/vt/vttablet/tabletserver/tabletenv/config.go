@@ -504,14 +504,21 @@ type (
 
 	// AdmissionConfig configures token admission for a read pool.
 	AdmissionConfig struct {
-		Mode           AdmissionMode
-		FixedTokens    int
-		LongLane       int
-		LongLaneMin    int
-		StallTimer     bool
-		StallMultiple  float64
-		MeanDecay      time.Duration
-		MeanSeed       time.Duration
+		Mode          AdmissionMode
+		FixedTokens   int
+		LongLane      int
+		LongLaneMin   int
+		StallTimer    bool
+		StallMultiple float64
+		MeanDecay     time.Duration
+		MeanSeed      time.Duration
+		// EscapeBackstop refuses escapes while the host's runnable threads,
+		// from /proc/loadavg, are at least this many times GOMAXPROCS.
+		// /proc/loadavg counts the whole host, not the cgroup, while
+		// GOMAXPROCS follows the cgroup CPU limit, so in a CPU-limited
+		// container on a larger host the backstop refuses more escapes than
+		// the container's own load warrants. Tablets run vttablet directly on
+		// their hosts, where the two agree.
 		EscapeBackstop float64
 	}
 )
@@ -559,8 +566,8 @@ func (c *TabletConfig) verifyAdmissionConfig() error {
 	if cfg.FixedTokens < 0 {
 		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--loadshed-oltp-read-admission-fixed-tokens must be >= 0 (specified value: %d)", cfg.FixedTokens)
 	}
-	if !(cfg.StallMultiple > 0) {
-		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--loadshed-oltp-read-admission-stall-multiple must be > 0 (specified value: %v)", cfg.StallMultiple)
+	if !(cfg.StallMultiple > 0) || math.IsInf(cfg.StallMultiple, 0) {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--loadshed-oltp-read-admission-stall-multiple must be > 0 and finite (specified value: %v)", cfg.StallMultiple)
 	}
 	if cfg.MeanDecay <= 0 {
 		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--loadshed-oltp-read-admission-mean-decay must be > 0 (specified value: %v)", cfg.MeanDecay)
@@ -568,8 +575,8 @@ func (c *TabletConfig) verifyAdmissionConfig() error {
 	if cfg.MeanSeed <= 0 {
 		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--loadshed-oltp-read-admission-mean-seed must be > 0 (specified value: %v)", cfg.MeanSeed)
 	}
-	if !(cfg.EscapeBackstop >= 0) {
-		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--loadshed-oltp-read-admission-escape-backstop must be >= 0 (specified value: %v)", cfg.EscapeBackstop)
+	if !(cfg.EscapeBackstop >= 0) || math.IsInf(cfg.EscapeBackstop, 0) {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--loadshed-oltp-read-admission-escape-backstop must be >= 0 and finite (specified value: %v)", cfg.EscapeBackstop)
 	}
 	if !cfg.IsEnabled() {
 		return nil

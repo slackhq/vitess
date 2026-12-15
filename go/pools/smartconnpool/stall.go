@@ -61,19 +61,38 @@ type stallTimer struct {
 	timer *time.Timer
 }
 
+// cacheLinePad keeps the fields on either side of it off one cache line.
+type cacheLinePad [64]byte
+
+// maxSampleWeight is the most weight one calm sample gets in the calm mean,
+// however long since the one before it, so one query after a long stretch
+// without calm samples can't replace the mean.
+const maxSampleWeight = 0.1
+
 // stallState is a pool's stall timer settings, calm mean and escape backstop.
+// The settings, read by every armed query, sit on cache lines apart from the
+// calm mean, written by every calm sample, and from the admission token
+// counters before them.
 type stallState struct {
+	_ cacheLinePad
+
 	on       atomic.Bool
 	multiple atomic.Uint64 // float64 bits
 	backstop atomic.Uint64 // float64 bits
+	// procs is GOMAXPROCS for the backstop, read by refreshProcs.
+	procs    atomic.Int64
 	runnable func() (int64, bool)
+	decayNs  float64
+	epoch    time.Time
 
-	decayNs float64
-	epoch   time.Time
-	meanNs  atomic.Uint64 // float64 bits
+	_ cacheLinePad
+
+	meanNs atomic.Uint64 // float64 bits
 	// lastNs is when the latest calm sample was taken, in ns since epoch.
 	lastNs  atomic.Int64
 	samples atomic.Int64
+
+	_ cacheLinePad
 
 	fires    atomic.Int64
 	refusals [numEscapeRefusals]atomic.Int64
@@ -83,6 +102,7 @@ func (s *stallState) init(config AdmissionConfig) {
 	s.on.Store(config.StallTimer)
 	s.setMultiple(config.StallMultiple)
 	s.setBackstop(config.EscapeBackstop)
+	s.refreshProcs()
 	s.runnable = config.Runnable
 	if s.runnable == nil {
 		s.runnable = hostRunnable
@@ -93,25 +113,43 @@ func (s *stallState) init(config AdmissionConfig) {
 }
 
 func (s *stallState) setMultiple(multiple float64) {
-	if multiple > 0 {
+	if multiple > 0 && !math.IsInf(multiple, 1) {
 		s.multiple.Store(math.Float64bits(multiple))
 	}
 }
 
 func (s *stallState) setBackstop(backstop float64) {
-	if backstop >= 0 {
+	if backstop >= 0 && !math.IsInf(backstop, 1) {
 		s.backstop.Store(math.Float64bits(backstop))
 	}
 }
 
+// refreshProcs reads GOMAXPROCS again for the backstop, so a refused escape
+// doesn't call runtime.GOMAXPROCS.
+func (s *stallState) refreshProcs() {
+	s.procs.Store(int64(runtime.GOMAXPROCS(0)))
+}
+
+// maxStallDeadline is the longest deadline, for a stall multiple and calm mean
+// whose product overflows a time.Duration.
+const maxStallDeadline = time.Duration(math.MaxInt64)
+
 // deadline is how long an armed query runs before its stall timer fires.
 func (s *stallState) deadline() time.Duration {
-	return time.Duration(math.Float64frombits(s.multiple.Load()) * math.Float64frombits(s.meanNs.Load()))
+	d := math.Float64frombits(s.multiple.Load()) * math.Float64frombits(s.meanNs.Load())
+	switch {
+	case !(d > 0):
+		return 0
+	case d >= float64(maxStallDeadline):
+		return maxStallDeadline
+	}
+	return time.Duration(d)
 }
 
 // sample folds a calm query's time into the calm mean, weighted by the time
-// since the previous calm sample: alpha = 1 - exp(-dt/MeanDecay).
-// Concurrent samples each take the part of dt since the one before them.
+// since the previous calm sample: alpha = min(1 - exp(-dt/MeanDecay),
+// maxSampleWeight). Concurrent samples each take the part of dt since the one
+// before them. A MeanDecay of 0 makes the mean the latest sample.
 func (s *stallState) sample(elapsed time.Duration) {
 	now := int64(time.Since(s.epoch))
 	var dt int64
@@ -127,7 +165,7 @@ func (s *stallState) sample(elapsed time.Duration) {
 	}
 	alpha := 1.0
 	if s.decayNs > 0 {
-		alpha = -math.Expm1(-float64(dt) / s.decayNs)
+		alpha = min(-math.Expm1(-float64(dt)/s.decayNs), maxSampleWeight)
 	}
 	if alpha > 0 {
 		x := float64(elapsed)
@@ -143,15 +181,15 @@ func (s *stallState) sample(elapsed time.Duration) {
 }
 
 // overBackstop reports whether the host's runnable threads are at least the
-// escape backstop times GOMAXPROCS. A runnable count that can't be read is
-// never over it.
+// escape backstop times GOMAXPROCS, as refreshProcs last read it. A runnable
+// count that can't be read is never over it.
 func (s *stallState) overBackstop() bool {
 	backstop := math.Float64frombits(s.backstop.Load())
 	if backstop <= 0 {
 		return false
 	}
 	runnable, ok := s.runnable()
-	return ok && float64(runnable) >= backstop*float64(runtime.GOMAXPROCS(0))
+	return ok && float64(runnable) >= backstop*float64(s.procs.Load())
 }
 
 // AdmissionStallTimer reports whether the stall timer is on.
@@ -178,7 +216,7 @@ func (pool *ConnPool[C]) AdmissionStallMultiple() float64 {
 }
 
 // SetAdmissionStallMultiple changes the stall multiple for timers armed from
-// now on. It ignores a multiple that isn't > 0.
+// now on. It ignores a multiple that isn't finite and > 0.
 func (pool *ConnPool[C]) SetAdmissionStallMultiple(multiple float64) {
 	if pool.admission == nil {
 		return
@@ -196,12 +234,13 @@ func (pool *ConnPool[C]) AdmissionEscapeBackstop() float64 {
 	return math.Float64frombits(pool.admission.stall.backstop.Load())
 }
 
-// SetAdmissionEscapeBackstop changes the escape backstop. 0 turns it off; it
-// ignores a negative backstop.
+// SetAdmissionEscapeBackstop changes the escape backstop and reads GOMAXPROCS
+// again for it. 0 turns it off; it ignores a negative or infinite backstop.
 func (pool *ConnPool[C]) SetAdmissionEscapeBackstop(backstop float64) {
 	if pool.admission == nil {
 		return
 	}
+	pool.admission.stall.refreshProcs()
 	pool.admission.stall.setBackstop(backstop)
 }
 
@@ -275,7 +314,7 @@ func (dbc *Pooled[C]) StartStallTimer() bool {
 	s.gen++
 	gen := s.gen
 	s.armed = true
-	s.timer = time.AfterFunc(deadline, func() { dbc.stalled(s, gen) })
+	s.timer = time.AfterFunc(deadline, func() { dbc.stalled(pool, s, gen) })
 	s.mu.Unlock()
 	return true
 }
@@ -300,9 +339,11 @@ func (dbc *Pooled[C]) StopStallTimer() {
 // stalled runs when the timer armed as gen fires. It acts only if that query
 // is still running; a callback that lost the race with StopStallTimer, or
 // fires after dbc was armed again, finds armed cleared or gen moved on. A
-// refused escape re-arms with the same gen, since this timer has fired.
-func (dbc *Pooled[C]) stalled(s *stallTimer, gen uint64) {
-	pool := dbc.pool
+// refused escape re-arms with the same gen, since this timer has fired. pool
+// is the pool dbc was borrowed from when StartStallTimer armed gen: a callback
+// that lost the race may run after the borrower's Taint cleared dbc.pool, so
+// it never reads dbc.pool.
+func (dbc *Pooled[C]) stalled(pool *ConnPool[C], s *stallTimer, gen uint64) {
 	st := &pool.admission.stall
 	s.mu.Lock()
 	if !s.armed || s.gen != gen {
@@ -315,7 +356,7 @@ func (dbc *Pooled[C]) stalled(s *stallTimer, gen uint64) {
 		return
 	}
 	st.fires.Add(1)
-	result := dbc.escape()
+	result := dbc.escape(pool)
 	if result == escapeOK {
 		s.armed = false
 		s.mu.Unlock()
@@ -327,26 +368,39 @@ func (dbc *Pooled[C]) stalled(s *stallTimer, gen uint64) {
 	if result == refusedNoToken || deadline <= 0 {
 		s.armed = false
 	} else {
-		s.timer = time.AfterFunc(deadline, func() { dbc.stalled(s, gen) })
+		s.timer = time.AfterFunc(deadline, func() { dbc.stalled(pool, s, gen) })
 	}
 	s.mu.Unlock()
 }
 
 // RecordQueryTime samples the time of a query the borrower ran on dbc into
 // the pool's calm mean, when dbc still holds a token and the pool is calm:
-// fewer connections in flight, holding a token or escaped, than the token
-// limit, and nobody waiting. The token limit stands in for a measured floor
-// of how many queries the host runs without queueing, which doesn't exist
-// yet. The borrower calls it after StopStallTimer, so an escaped query isn't
-// sampled.
+// the other connections in flight, holding a token or escaped, are fewer than
+// the token limit, and nobody is waiting. The token limit stands in for a
+// measured floor of how many queries the host runs without queueing, which
+// doesn't exist yet. The borrower calls it after StopStallTimer, so an
+// escaped query isn't sampled.
 func (dbc *Pooled[C]) RecordQueryTime(elapsed time.Duration) {
+	if dbc.calm() {
+		dbc.pool.admission.stall.sample(elapsed)
+	}
+}
+
+// RecordQuerySince is RecordQueryTime for a query that started at start. It
+// reads the clock only when the query is sampled.
+func (dbc *Pooled[C]) RecordQuerySince(start time.Time) {
+	if dbc.calm() {
+		dbc.pool.admission.stall.sample(time.Since(start))
+	}
+}
+
+// calm reports whether a query dbc just ran is sampled into the calm mean.
+func (dbc *Pooled[C]) calm() bool {
 	pool := dbc.pool
 	if pool == nil || !pool.admissionOn() || dbc.hold.Load() != holdToken {
-		return
+		return false
 	}
 	a := pool.admission
-	if a.inUse.Load()+a.escaped.Load() >= a.limit.Load() || pool.wait.numWaiting() != 0 {
-		return
-	}
-	a.stall.sample(elapsed)
+	others := a.inUse.Load() + a.escaped.Load() - 1
+	return others < a.limit.Load() && pool.wait.numWaiting() == 0
 }

@@ -392,7 +392,7 @@ func TestAdmissionStress(t *testing.T) {
 							runtime.Gosched()
 							if armed {
 								conn.StopStallTimer()
-								conn.RecordQueryTime(10 * time.Microsecond)
+								conn.RecordQuerySince(time.Now().Add(-10 * time.Microsecond))
 								hold = conn.hold.Load()
 								if hold == holdEscaped {
 									escapes.Add(1)
@@ -408,7 +408,13 @@ func TestAdmissionStress(t *testing.T) {
 								conn.Recycle()
 								return fmt.Errorf("owner race: %d with %d", previousOwner, tid)
 							}
-							conn.Recycle()
+							// Tainting right after StopStallTimer races a timer that
+							// fired but hasn't run its callback yet.
+							if armed && (w+round)%2 == 0 {
+								conn.Taint()
+							} else {
+								conn.Recycle()
+							}
 							completed.Add(1)
 						}
 						return nil

@@ -162,9 +162,9 @@ func (dbc *Conn) Exec(ctx context.Context, query string, maxrows int, wantfields
 	panic("unreachable")
 }
 
-// execOnce runs query once. track arms the pool's stall timer for it and
-// samples its time into the pool's calm mean; settings queries run while the
-// pool is still handing the connection out, so they pass false.
+// execOnce runs query once. track arms the pool's stall timer for it and, when
+// it succeeds, samples its time into the pool's calm mean; settings queries
+// run while the pool is still handing the connection out, so they pass false.
 func (dbc *Conn) execOnce(ctx context.Context, query string, maxrows int, wantfields bool, insideTxn bool, track bool) (*sqltypes.Result, error) {
 	dbc.current.Store(&query)
 	defer dbc.current.Store(nil)
@@ -188,11 +188,7 @@ func (dbc *Conn) execOnce(ctx context.Context, query string, maxrows int, wantfi
 		defer wg.Done()
 		dbc.terminate(ctx, insideTxn, now)
 	})
-	armed := track && dbc.startStallTimer()
-	result, err := dbc.conn.ExecuteFetch(query, maxrows, wantfields)
-	if track {
-		dbc.queryDone(armed, now)
-	}
+	result, err := dbc.executeFetch(query, maxrows, wantfields, track)
 	if !stop() {
 		// The context was cancelled and terminate has started. Wait for
 		// it to finish so that the kill statement completes and the dba
@@ -204,6 +200,11 @@ func (dbc *Conn) execOnce(ctx context.Context, query string, maxrows int, wantfi
 	// goroutine (not triggered by context cancellation).
 	if dbcErr := dbc.Err(); dbcErr != nil {
 		return nil, dbcErr
+	}
+	if track && err == nil && dbc.pooled != nil {
+		// A killed query isn't sampled. RecordQuerySince reads the clock
+		// only when it samples.
+		dbc.pooled.RecordQuerySince(now)
 	}
 	return result, err
 }
@@ -238,22 +239,24 @@ func (dbc *Conn) ExecOnce(ctx context.Context, query string, maxrows int, wantfi
 	return dbc.execOnce(ctx, query, maxrows, wantfields, true /* Once means we are in a txn*/, true)
 }
 
-// startStallTimer arms the stall timer of the Pooled that borrowed dbc for a
-// query about to run, and reports whether it did.
-func (dbc *Conn) startStallTimer() bool {
-	return dbc.pooled != nil && dbc.pooled.StartStallTimer()
+// executeFetch runs ExecuteFetch. track arms the stall timer of the Pooled
+// that borrowed dbc for it, and stops the timer when ExecuteFetch returns or
+// panics.
+func (dbc *Conn) executeFetch(query string, maxrows int, wantfields bool, track bool) (*sqltypes.Result, error) {
+	if track && dbc.pooled != nil && dbc.pooled.StartStallTimer() {
+		defer dbc.pooled.StopStallTimer()
+	}
+	return dbc.conn.ExecuteFetch(query, maxrows, wantfields)
 }
 
-// queryDone stops the stall timer startStallTimer armed, then samples the
-// query's time into the pool's calm mean.
-func (dbc *Conn) queryDone(armed bool, start time.Time) {
-	if dbc.pooled == nil {
-		return
+// executeStreamFetch runs ExecuteStreamFetch with the stall timer of the
+// Pooled that borrowed dbc armed, and stops the timer when ExecuteStreamFetch
+// returns or panics.
+func (dbc *Conn) executeStreamFetch(query string, callback func(*sqltypes.Result) error, alloc func() *sqltypes.Result, streamBufferSize int) error {
+	if dbc.pooled != nil && dbc.pooled.StartStallTimer() {
+		defer dbc.pooled.StopStallTimer()
 	}
-	if armed {
-		dbc.pooled.StopStallTimer()
-	}
-	dbc.pooled.RecordQueryTime(time.Since(start))
+	return dbc.conn.ExecuteStreamFetch(query, callback, alloc, streamBufferSize)
 }
 
 // FetchNext returns the next result set.
@@ -344,11 +347,7 @@ func (dbc *Conn) streamOnce(
 		defer wg.Done()
 		dbc.terminate(ctx, insideTxn, now)
 	})
-	armed := dbc.startStallTimer()
-	err := dbc.conn.ExecuteStreamFetch(query, callback, alloc, streamBufferSize)
-	if armed {
-		dbc.pooled.StopStallTimer()
-	}
+	err := dbc.executeStreamFetch(query, callback, alloc, streamBufferSize)
 	if !stop() {
 		wg.Wait()
 		return dbc.Err()
