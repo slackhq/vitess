@@ -1030,6 +1030,23 @@ func TestPoolLoadShedPropagation(t *testing.T) {
 	}
 }
 
+func TestPoolMemoryPressurePropagation(t *testing.T) {
+	var state TestState
+	p := NewPool(&Config[*TestConn]{Capacity: 1, MemoryPressureHeadDrop: true})
+	require.NotNil(t, p.wait.memoryPressure)
+	p.wait.memoryPressure = func() bool { return true }
+	p.Open(newConnector(&state), nil)
+	t.Cleanup(p.Close)
+
+	for _, setting := range []*Setting{nil, sFoo} {
+		conn, err := p.GetWithPriority(t.Context(), setting, 100)
+		require.NoError(t, err)
+		_, err = p.GetWithPriority(t.Context(), setting, 100)
+		conn.Recycle()
+		require.ErrorIs(t, err, ErrPoolMemoryPressure)
+	}
+}
+
 func TestExpired(t *testing.T) {
 	var state TestState
 

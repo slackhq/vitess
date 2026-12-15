@@ -153,6 +153,7 @@ func registerTabletEnvFlags(fs *pflag.FlagSet) {
 	fs.UintVar(&currentConfig.OlapReadPool.MaxWaiters, "queryserver-config-stream-pool-waiter-cap", defaultConfig.OlapReadPool.MaxWaiters, "query server stream pool waiter cap is the maximum number of streaming queries allowed to wait for a connection from the pool. If set to 0 (default) then there is no limit.")
 	fs.UintVar(&currentConfig.TxPool.MaxWaiters, "queryserver-config-txpool-waiter-cap", defaultConfig.TxPool.MaxWaiters, "query server transaction pool waiter cap is the maximum number of transactions allowed to wait for a connection from the pool. If set to 0 (default) then there is no limit.")
 	fs.BoolVar(&currentConfig.PoolWaiterCapDryRun, "queryserver-config-pool-waiter-cap-dryrun", defaultConfig.PoolWaiterCapDryRun, "If true, pool waiter cap rejections are logged and counted in metrics but queries are still allowed to wait. Use to observe rejection rates before enforcing.")
+	fs.BoolVar(&currentConfig.PoolMemoryPressureHeadDrop, "queryserver-config-pool-memory-pressure-head-drop", defaultConfig.PoolMemoryPressureHeadDrop, "At 90% of GOMEMLIMIT or higher, replace the oldest waiter in the lowest eligible priority class, or reject the incoming wait. Priority 0 is protected.")
 	fs.DurationVar(&currentConfig.OltpReadPool.IdleTimeout, "queryserver-config-idle-timeout", defaultConfig.OltpReadPool.IdleTimeout, "query server idle timeout, vttablet manages various mysql connection pools. This config means if a connection has not been used in given idle timeout, this connection will be removed from pool. This effectively manages number of connection objects and optimize the pool performance.")
 	fs.DurationVar(&currentConfig.OltpReadPool.MaxLifetime, "queryserver-config-pool-conn-max-lifetime", defaultConfig.OltpReadPool.MaxLifetime, "query server connection max lifetime, vttablet manages various mysql connection pools. This config means if a connection has lived at least this long, it connection will be removed from pool upon the next time it is returned to the pool.")
 
@@ -393,7 +394,8 @@ type TabletConfig struct {
 	TableACLExemptACL    string        `json:"-"`
 	TwoPCAbandonAge      time.Duration `json:"-"`
 
-	PoolWaiterCapDryRun bool `json:"-"`
+	PoolWaiterCapDryRun        bool `json:"-"`
+	PoolMemoryPressureHeadDrop bool `json:"-"`
 
 	EnableTxThrottler              bool                          `json:"-"`
 	TxThrottlerConfig              *TxThrottlerConfigFlag        `json:"-"`

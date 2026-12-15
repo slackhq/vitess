@@ -170,6 +170,70 @@ func TestWaitlistOffUsesLegacyQueue(t *testing.T) {
 	assert.ErrorIs(t, <-errs, ErrConnPoolClosed)
 }
 
+func TestWaitlistMemoryPressureHeadDrop(t *testing.T) {
+	for _, modes := range [][2]loadshed.Mode{
+		{loadshed.ModeOff, loadshed.ModeOff},
+		{loadshed.ModeShadow, loadshed.ModeShadow},
+		{loadshed.ModeEnabled, loadshed.ModeEnabled},
+		{loadshed.ModeOff, loadshed.ModeShadow},
+		{loadshed.ModeShadow, loadshed.ModeOff},
+	} {
+		t.Run(string(modes[0])+"_to_"+string(modes[1]), func(t *testing.T) {
+			config := newMutableTestPoolConfig(modes[0])
+			wl := waitlist[*TestConn]{}
+			wl.init("ConnPool", config)
+			var pressure atomic.Bool
+			wl.memoryPressure = pressure.Load
+
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			t.Cleanup(cancel)
+			const maxWaiters = 4
+			start := func(priority int) <-chan error {
+				result := make(chan error, 1)
+				go func() {
+					_, err := wl.waitForConn(ctx, nil, nil, maxWaiters, priority, false)
+					result <- err
+				}()
+				return result
+			}
+			enqueue := func(priority, depth int) <-chan error {
+				result := start(priority)
+				require.Eventually(t, func() bool { return wl.numWaiting() == depth }, 30*time.Second, time.Millisecond)
+				return result
+			}
+			protected := enqueue(loadshed.PriorityUndroppable, 1)
+			important := enqueue(10, 2)
+			oldestLow := enqueue(70, 3)
+			nextLow := enqueue(70, 4)
+
+			config.setMode(modes[1])
+			pressure.Store(true)
+			require.ErrorIs(t, <-start(80), ErrPoolMemoryPressure)
+			canceled, cancelArrival := context.WithCancel(ctx)
+			cancelArrival()
+			_, err := wl.waitForConn(canceled, nil, nil, maxWaiters, 1, false)
+			require.ErrorIs(t, err, context.Canceled)
+			replacement := start(70)
+			require.ErrorIs(t, <-oldestLow, ErrPoolMemoryPressure)
+			assert.Equal(t, maxWaiters, wl.numWaiting())
+
+			conn := &Pooled[*TestConn]{Conn: &TestConn{}}
+			require.True(t, wl.tryReturnConn(conn))
+			require.NoError(t, <-protected)
+			require.True(t, wl.tryReturnConn(conn))
+			require.NoError(t, <-important)
+
+			cancel()
+			for _, result := range []<-chan error{nextLow, replacement} {
+				assert.ErrorIs(t, <-result, context.Canceled)
+			}
+			assert.Zero(t, wl.numWaiting())
+			_, err = wl.waitForConn(t.Context(), nil, nil, maxWaiters, 70, false)
+			assert.ErrorIs(t, err, ErrPoolMemoryPressure)
+		})
+	}
+}
+
 func TestWaitlistWaiterCap(t *testing.T) {
 	wl := waitlist[*TestConn]{}
 	wl.init("", nil)
