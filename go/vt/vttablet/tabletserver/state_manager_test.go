@@ -97,6 +97,16 @@ func TestStateManagerServePrimary(t *testing.T) {
 	assert.Equal(t, StateServing, sm.state)
 }
 
+func TestStateManagerAppliesLoadshedCapacityAfterPublishing(t *testing.T) {
+	sm := newTestStateManager()
+	defer sm.StopService()
+
+	require.NoError(t, sm.SetServingType(topodatapb.TabletType_REPLICA, testNow, StateServing, ""))
+	require.NoError(t, sm.SetServingType(topodatapb.TabletType_PRIMARY, testNow, StateServing, ""))
+
+	assert.Equal(t, []topodatapb.TabletType{topodatapb.TabletType_REPLICA, topodatapb.TabletType_PRIMARY}, sm.pools.(*testLoadshedPools).tabletTypes)
+}
+
 func TestStateManagerServeNonPrimary(t *testing.T) {
 	sm := newTestStateManager()
 	defer sm.StopService()
@@ -779,6 +789,7 @@ func newTestStateManager() *stateManager {
 		tableGC:           &testTableGC{},
 		rw:                newRequestsWaiter(),
 	}
+	sm.pools = &testLoadshedPools{sm: sm}
 	sm.Init(env, &querypb.Target{})
 	sm.hs.InitDBConfig(&querypb.Target{})
 	log.Infof("returning sm: %p", sm)
@@ -929,6 +940,15 @@ func (te *testTxEngine) Close() {
 }
 
 func (te *testTxEngine) RollbackPrepared() {}
+
+type testLoadshedPools struct {
+	sm          *stateManager
+	tabletTypes []topodatapb.TabletType
+}
+
+func (p *testLoadshedPools) applyLoadshedCapacity() {
+	p.tabletTypes = append(p.tabletTypes, p.sm.Target().TabletType)
+}
 
 type testSubcomponent struct {
 	testOrderState

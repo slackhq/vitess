@@ -108,6 +108,29 @@ func TestDebugEnvLoadshedParams(t *testing.T) {
 	assert.Equal(t, 15.0, tsv.Config().LoadshedTx.IntervalRatioValue())
 }
 
+func TestDebugEnvLoadshedPoolSize(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	db, tsv := setupTabletServerTest(t, ctx, "")
+	defer tsv.StopService()
+	defer db.Close()
+	readPoolSize, txPoolSize := tsv.PoolSize(), tsv.TxPoolSize()
+
+	postVar(t, tsv, "LoadshedOltpReadPoolSize", "2")
+	postVar(t, tsv, "LoadshedTxPoolSize", "3")
+	assert.Equal(t, readPoolSize, tsv.PoolSize())
+	assert.Equal(t, txPoolSize, tsv.TxPoolSize())
+
+	postVar(t, tsv, "LoadshedOltpReadMode", "enabled")
+	postVar(t, tsv, "LoadshedTxMode", "enabled")
+	assert.Equal(t, 2, tsv.PoolSize())
+	assert.Equal(t, 3, tsv.TxPoolSize())
+	assert.EqualValues(t, 3, tsv.te.txPool.scp.foundRowsPool.Capacity())
+
+	postVar(t, tsv, "LoadshedOltpReadMode", "off")
+	assert.Equal(t, readPoolSize, tsv.PoolSize())
+}
+
 func TestDebugEnvLoadshedParamsListed(t *testing.T) {
 	tsv := newDebugEnvTabletServer(t)
 	vars := getVars(tsv)
@@ -125,6 +148,8 @@ func TestDebugEnvLoadshedParamsListed(t *testing.T) {
 		"LoadshedTxTarget",
 		"LoadshedTxInitialTarget",
 		"LoadshedTxIntervalRatio",
+		"LoadshedOltpReadPoolSize",
+		"LoadshedTxPoolSize",
 	} {
 		_, ok := names[want]
 		assert.Truef(t, ok, "getVars should list %s", want)

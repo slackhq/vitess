@@ -91,6 +91,42 @@ func TestLoadshedModeFollowsTabletType(t *testing.T) {
 	}
 }
 
+func TestLoadshedCapacityFollowsTabletType(t *testing.T) {
+	db := fakesqldb.New(t)
+	defer db.Close()
+	cfg := tabletenv.NewDefaultConfig()
+	require.NoError(t, cfg.LoadshedOltpRead.SetMode("enabled-replicas"))
+	cfg.LoadshedOltpRead.SetPoolSize(3)
+	env := &mutableTabletTypeEnv{
+		Env:        tabletenv.NewEnv(vtenv.NewTestEnv(), cfg, t.Name()),
+		tabletType: topodatapb.TabletType_REPLICA,
+	}
+	connPool := NewPool(env, "ConnPool", tabletenv.ConnPoolConfig{Size: 10})
+
+	require.NoError(t, connPool.ApplyLoadshedCapacity(t.Context()))
+	assert.Zero(t, connPool.Capacity(), "a closed pool stays closed")
+
+	params := dbconfigs.New(db.ConnParams())
+	connPool.Open(params, params, params)
+	defer connPool.Close()
+	require.NoError(t, connPool.ApplyLoadshedCapacity(t.Context()))
+	assert.EqualValues(t, 3, connPool.Capacity())
+
+	require.NoError(t, connPool.SetNormalCapacity(t.Context(), 20))
+	assert.EqualValues(t, 3, connPool.Capacity())
+	require.NoError(t, connPool.SetNormalCapacity(t.Context(), 2))
+	assert.EqualValues(t, 2, connPool.Capacity())
+
+	env.tabletType = topodatapb.TabletType_PRIMARY
+	require.NoError(t, connPool.SetNormalCapacity(t.Context(), 20))
+	assert.EqualValues(t, 20, connPool.Capacity())
+
+	connPool.Close()
+	connPool.Open(params, params, params)
+	require.NoError(t, connPool.ApplyLoadshedCapacity(t.Context()))
+	assert.EqualValues(t, 10, connPool.Capacity(), "reopening restores the configured size")
+}
+
 func TestConnPoolGet(t *testing.T) {
 	db := fakesqldb.New(t)
 	defer db.Close()

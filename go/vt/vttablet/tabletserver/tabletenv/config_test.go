@@ -405,6 +405,35 @@ func TestLoadshedModeEffectiveMode(t *testing.T) {
 	}
 }
 
+func TestLoadshedPoolSizeFor(t *testing.T) {
+	tests := []struct {
+		name       string
+		mode       LoadshedMode
+		poolSize   int
+		tabletType topodatapb.TabletType
+		want       int64
+	}{
+		{name: "unset", mode: LoadshedModeEnabled, tabletType: topodatapb.TabletType_PRIMARY, want: 10},
+		{name: "enabled", mode: LoadshedModeEnabled, poolSize: 4, tabletType: topodatapb.TabletType_PRIMARY, want: 4},
+		{name: "shadow", mode: LoadshedModeShadow, poolSize: 4, tabletType: topodatapb.TabletType_REPLICA, want: 10},
+		{name: "enabled replicas primary", mode: LoadshedModeEnabledReplicas, poolSize: 4, tabletType: topodatapb.TabletType_PRIMARY, want: 10},
+		{name: "enabled replicas replica", mode: LoadshedModeEnabledReplicas, poolSize: 4, tabletType: topodatapb.TabletType_REPLICA, want: 4},
+		{name: "not below normal size", mode: LoadshedModeEnabled, poolSize: 10, tabletType: topodatapb.TabletType_PRIMARY, want: 10},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := NewDefaultConfig()
+			require.NoError(t, cfg.LoadshedOltpRead.SetMode(string(tt.mode)))
+			cfg.LoadshedOltpRead.SetPoolSize(tt.poolSize)
+			assert.Equal(t, tt.want, cfg.LoadshedOltpRead.PoolSizeFor(tt.tabletType, 10))
+		})
+	}
+
+	var nilConfig *LoadshedConfig
+	assert.EqualValues(t, 10, nilConfig.PoolSizeFor(topodatapb.TabletType_REPLICA, 10))
+}
+
 func TestLoadshedInitialTargetFallsBackToTarget(t *testing.T) {
 	cfg := NewDefaultConfig()
 
@@ -495,8 +524,11 @@ func TestLoadshedFlagsAreIndependentPerPool(t *testing.T) {
 	require.NoError(t, fs.Set("loadshed-oltp-read-initial-target", "17ms"))
 	require.NoError(t, fs.Set("loadshed-tx-target", "11ms"))
 	require.NoError(t, fs.Set("loadshed-tx-initial-target", "23ms"))
+	require.NoError(t, fs.Set("loadshed-tx-pool-size", "5"))
 
 	assert.Equal(t, LoadshedModeEnabledReplicas, currentConfig.LoadshedOltpRead.Mode)
+	assert.Zero(t, currentConfig.LoadshedOltpRead.PoolSize)
+	assert.Equal(t, 5, currentConfig.LoadshedTx.PoolSize)
 	assert.Equal(t, 7*time.Millisecond, currentConfig.LoadshedOltpRead.Target)
 	assert.Equal(t, 17*time.Millisecond, currentConfig.LoadshedOltpRead.InitialTarget)
 	assert.Equal(t, LoadshedModeOff, currentConfig.LoadshedTx.Mode)

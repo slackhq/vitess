@@ -125,6 +125,7 @@ type stateManager struct {
 	ddle        onlineDDLExecutor
 	throttler   lagThrottler
 	tableGC     tableGarbageCollector
+	pools       loadshedPools
 
 	// hcticks starts on initialization and runs forever.
 	hcticks *timer.Timer
@@ -192,6 +193,10 @@ type (
 	tableGarbageCollector interface {
 		Open() error
 		Close()
+	}
+
+	loadshedPools interface {
+		applyLoadshedCapacity()
 	}
 )
 
@@ -651,6 +656,7 @@ func (sm *stateManager) setState(tabletType topodatapb.TabletType, state serving
 	defer logInitTime.Do(func() {
 		log.Infof("Tablet Init took %d ms", time.Since(servenv.GetInitStartTime()).Milliseconds())
 	})
+	defer sm.pools.applyLoadshedCapacity()
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	if tabletType == topodatapb.TabletType_UNKNOWN {

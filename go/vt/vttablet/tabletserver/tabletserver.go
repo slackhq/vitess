@@ -60,6 +60,7 @@ import (
 	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vttablet/onlineddl"
 	"vitess.io/vitess/go/vt/vttablet/queryservice"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/connpool"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/gc"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/messager"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/planbuilder"
@@ -204,6 +205,7 @@ func NewTabletServer(ctx context.Context, env *vtenv.Environment, name string, c
 		ddle:              tsv.onlineDDLExecutor,
 		throttler:         tsv.lagThrottler,
 		tableGC:           tsv.tableGC,
+		pools:             tsv,
 		rw:                newRequestsWaiter(),
 		diskHealthMonitor: newDiskHealthMonitor(ctx),
 	}
@@ -2003,7 +2005,7 @@ func (tsv *TabletServer) SetPoolSize(ctx context.Context, val int) error {
 	if val <= 0 {
 		return nil
 	}
-	return tsv.qe.conns.SetCapacity(ctx, int64(val))
+	return tsv.qe.conns.SetNormalCapacity(ctx, int64(val))
 }
 
 // PoolSize returns the pool size.
@@ -2029,15 +2031,25 @@ func (tsv *TabletServer) StreamPoolSize() int {
 // SetTxPoolSize changes the tx pool size to the specified value.
 func (tsv *TabletServer) SetTxPoolSize(ctx context.Context, val int) error {
 	// TxPool manages two pools, one for normal connections and one for CLIENT_FOUND_ROWS capability enabled on the connections.
-	if err := tsv.te.txPool.scp.conns.SetCapacity(ctx, int64(val)); err != nil {
+	if err := tsv.te.txPool.scp.conns.SetNormalCapacity(ctx, int64(val)); err != nil {
 		return err
 	}
-	return tsv.te.txPool.scp.foundRowsPool.SetCapacity(ctx, int64(val))
+	return tsv.te.txPool.scp.foundRowsPool.SetNormalCapacity(ctx, int64(val))
 }
 
 // TxPoolSize returns the tx pool size.
 func (tsv *TabletServer) TxPoolSize() int {
 	return tsv.te.txPool.scp.Capacity()
+}
+
+func (tsv *TabletServer) applyLoadshedCapacity() {
+	ctx, cancel := context.WithTimeout(context.Background(), smartconnpool.PoolCloseTimeout)
+	defer cancel()
+	for _, pool := range []*connpool.Pool{tsv.qe.conns, tsv.te.txPool.scp.conns, tsv.te.txPool.scp.foundRowsPool} {
+		if err := pool.ApplyLoadshedCapacity(ctx); err != nil {
+			log.Errorf("Failed to resize %s for load shedding: %v", pool.Name, err)
+		}
+	}
 }
 
 func (tsv *TabletServer) SetReadPoolWaiterCap(val int) {

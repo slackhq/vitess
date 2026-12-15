@@ -212,12 +212,16 @@ func handlePost(tsv *TabletServer, w http.ResponseWriter, r *http.Request) {
 		err = setFloat64Val(tsv.SetThrottleMetricThreshold)
 	case "LoadshedOltpReadMode", "LoadshedTxMode":
 		err = setStringVal(loadshedConfig(tsv, varname).SetMode)
+		tsv.applyLoadshedCapacity()
 	case "LoadshedOltpReadTarget", "LoadshedTxTarget":
 		err = setDurationVal(loadshedConfig(tsv, varname).SetTarget)
 	case "LoadshedOltpReadInitialTarget", "LoadshedTxInitialTarget":
 		err = setDurationVal(loadshedConfig(tsv, varname).SetInitialTarget)
 	case "LoadshedOltpReadIntervalRatio", "LoadshedTxIntervalRatio":
 		err = setFloat64Val(loadshedConfig(tsv, varname).SetIntervalRatio)
+	case "LoadshedOltpReadPoolSize", "LoadshedTxPoolSize":
+		err = setIntVal(loadshedConfig(tsv, varname).SetPoolSize)
+		tsv.applyLoadshedCapacity()
 	case "TopoCellInfoCacheTTL":
 		err = setDurationVal(tsv.topoServer.SetCellInfoCacheTTL)
 	case "Consolidator":
@@ -274,6 +278,7 @@ func getVars(tsv *TabletServer) []envValue {
 		vars = addVar(vars, prefix+"Target", cfg.TargetValue)
 		vars = addVar(vars, prefix+"InitialTarget", cfg.InitialTargetValue)
 		vars = addVar(vars, prefix+"IntervalRatio", cfg.IntervalRatioValue)
+		vars = addVar(vars, prefix+"PoolSize", cfg.PoolSizeValue)
 	}
 	addLoadshedVars("LoadshedOltpRead", &tsv.Config().LoadshedOltpRead)
 	addLoadshedVars("LoadshedTx", &tsv.Config().LoadshedTx)

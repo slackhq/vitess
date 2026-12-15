@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"vitess.io/vitess/go/netutil"
@@ -78,13 +79,18 @@ type Pool struct {
 
 	appDebugParams dbconfigs.Connector
 	getConnTime    *servenv.TimingsWrapper
+
+	loadshed       *tabletenv.LoadshedConfig
+	capacityMu     sync.Mutex
+	normalCapacity int64
 }
 
 // NewPool creates a new Pool. The name selects its stats and load-shedding configuration.
 func NewPool(env tabletenv.Env, name string, cfg tabletenv.ConnPoolConfig) *Pool {
 	cp := &Pool{
-		timeout: cfg.Timeout,
-		env:     env,
+		timeout:  cfg.Timeout,
+		env:      env,
+		loadshed: env.Config().LoadshedConfig(name),
 	}
 
 	config := smartconnpool.Config[*Conn]{
@@ -128,6 +134,11 @@ func (cp *Pool) Open(appParams, dbaParams, appDebugParams dbconfigs.Connector) {
 		return newPooledConn(ctx, cp, appParams)
 	}
 
+	cp.capacityMu.Lock()
+	defer cp.capacityMu.Unlock()
+	if !cp.ConnPool.IsOpen() {
+		cp.normalCapacity = cp.MaxCapacity()
+	}
 	cp.ConnPool.Open(connect, refresh)
 	cp.dbaPool.Open(dbaParams)
 }
@@ -135,8 +146,33 @@ func (cp *Pool) Open(appParams, dbaParams, appDebugParams dbconfigs.Connector) {
 // Close will close the pool and wait for connections to be returned before
 // exiting.
 func (cp *Pool) Close() {
+	cp.capacityMu.Lock()
+	defer cp.capacityMu.Unlock()
 	cp.ConnPool.Close()
 	cp.dbaPool.Close()
+}
+
+// ApplyLoadshedCapacity sets an open pool's capacity to its load shedder's pool size for the
+// current tablet type.
+func (cp *Pool) ApplyLoadshedCapacity(ctx context.Context) error {
+	cp.capacityMu.Lock()
+	defer cp.capacityMu.Unlock()
+	return cp.applyLoadshedCapacityLocked(ctx)
+}
+
+// SetNormalCapacity sets the pool's capacity for when its load shedder doesn't shrink it.
+func (cp *Pool) SetNormalCapacity(ctx context.Context, capacity int64) error {
+	cp.capacityMu.Lock()
+	defer cp.capacityMu.Unlock()
+	cp.normalCapacity = capacity
+	return cp.applyLoadshedCapacityLocked(ctx)
+}
+
+func (cp *Pool) applyLoadshedCapacityLocked(ctx context.Context) error {
+	if !cp.ConnPool.IsOpen() {
+		return nil
+	}
+	return cp.ConnPool.SetCapacity(ctx, cp.loadshed.PoolSizeFor(cp.env.TabletType(), cp.normalCapacity))
 }
 
 // Get returns a connection.

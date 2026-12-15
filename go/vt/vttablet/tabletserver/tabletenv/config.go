@@ -240,6 +240,7 @@ func registerLoadshedFlags(fs *pflag.FlagSet, pool string, cfg *LoadshedConfig, 
 	fs.DurationVar(&cfg.Target, "loadshed-"+pool+"-target", defaultCfg.Target, "CoDel target delay for the "+pool+" load shedder.")
 	fs.DurationVar(&cfg.InitialTarget, "loadshed-"+pool+"-initial-target", defaultCfg.InitialTarget, "Initial CoDel target delay for the "+pool+" load shedder. 0 uses its normal target.")
 	fs.Float64Var(&cfg.IntervalRatio, "loadshed-"+pool+"-interval-ratio", defaultCfg.IntervalRatio, "CoDel observation interval for the "+pool+" load shedder, as a multiple of its target.")
+	fs.IntVar(&cfg.PoolSize, "loadshed-"+pool+"-pool-size", defaultCfg.PoolSize, "Size of the "+pool+" pool while its load shedder is enabled. 0 keeps its normal size.")
 }
 
 var (
@@ -426,6 +427,7 @@ type (
 		Target        time.Duration
 		InitialTarget time.Duration
 		IntervalRatio float64
+		PoolSize      int
 	}
 )
 
@@ -582,6 +584,32 @@ func (c *LoadshedConfig) SetIntervalRatio(intervalRatio float64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.IntervalRatio = intervalRatio
+}
+
+func (c *LoadshedConfig) PoolSizeValue() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.PoolSize
+}
+
+func (c *LoadshedConfig) SetPoolSize(poolSize int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.PoolSize = poolSize
+}
+
+// PoolSizeFor returns PoolSize if it is below normalSize and the load shedder is enabled for
+// tabletType, and normalSize otherwise.
+func (c *LoadshedConfig) PoolSizeFor(tabletType topodatapb.TabletType, normalSize int64) int64 {
+	if c == nil {
+		return normalSize
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.PoolSize <= 0 || int64(c.PoolSize) >= normalSize || c.Mode.EffectiveMode(tabletType) != loadshed.ModeEnabled {
+		return normalSize
+	}
+	return int64(c.PoolSize)
 }
 
 func (cfg *TabletConfig) MarshalJSON() ([]byte, error) {
