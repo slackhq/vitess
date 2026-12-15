@@ -38,7 +38,7 @@ func TestSnakeDropTimerReArmsAfterEarlyFire(t *testing.T) {
 	}{
 		{name: "dropping", dropping: true},
 		// A dequeue under target clears dropping while droppable work stays
-		// queued. lockedArmDropTimer would set dropping again, so this case
+		// queued. armDropTimer would set dropping again, so this case
 		// fails if the early path uses it.
 		{name: "not dropping", dropping: false},
 	} {
@@ -50,7 +50,6 @@ func TestSnakeDropTimerReArmsAfterEarlyFire(t *testing.T) {
 				Mode:  func() Mode { return ModeEnabled },
 			})
 			s.clockFunc = clock.nowFunc
-			s.q.nowNs = clock.nowFunc
 
 			// Burst 1 arms the timer for 100ms.
 			s.Enqueue(0)
