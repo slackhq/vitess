@@ -17,9 +17,11 @@ limitations under the License.
 package vterrors
 
 import (
+	"errors"
 	"fmt"
 	"io"
 
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -45,12 +47,44 @@ func truncateError(err error) string {
 	return fmt.Sprintf("%v %v", truncatedErr, truncateInfo)
 }
 
+const (
+	snakeReadShedDomain = "vitess.io"
+	snakeReadShedReason = "SNAKE_READ_SHED"
+)
+
+type snakeReadShedError struct{ error }
+
+func (e *snakeReadShedError) Unwrap() error { return e.error }
+func (e *snakeReadShedError) Cause() error  { return e.error }
+
+// MarkSnakeReadShed marks a read rejected by Snake before execution.
+func MarkSnakeReadShed(err error) error {
+	return &snakeReadShedError{err}
+}
+
+// IsSnakeReadShed reports whether an error is a marked Snake read rejection.
+func IsSnakeReadShed(err error) bool {
+	for cause := err; cause != nil; cause = Cause(cause) {
+		var shed *snakeReadShedError
+		if errors.As(cause, &shed) {
+			return true
+		}
+	}
+	return false
+}
+
 // ToGRPC returns an error as a gRPC error, with the appropriate error code.
 func ToGRPC(err error) error {
 	if err == nil {
 		return nil
 	}
-	return status.Errorf(codes.Code(Code(err)), "%v", truncateError(err))
+	s := status.New(codes.Code(Code(err)), truncateError(err))
+	if s.Code() == codes.ResourceExhausted && IsSnakeReadShed(err) {
+		if marked, detailErr := s.WithDetails(&errdetails.ErrorInfo{Domain: snakeReadShedDomain, Reason: snakeReadShedReason}); detailErr == nil {
+			return marked.Err()
+		}
+	}
+	return s.Err()
 }
 
 // FromGRPC returns a gRPC error as a vtError, translating between error codes.
@@ -65,9 +99,14 @@ func FromGRPC(err error) error {
 		// Do not wrap io.EOF because we compare against it for finished streams.
 		return err
 	}
-	code := codes.Unknown
-	if s, ok := status.FromError(err); ok {
-		code = s.Code()
+	s := status.Convert(err)
+	converted := New(vtrpcpb.Code(s.Code()), err.Error())
+	if s.Code() == codes.ResourceExhausted {
+		for _, detail := range s.Details() {
+			if info, ok := detail.(*errdetails.ErrorInfo); ok && info.Domain == snakeReadShedDomain && info.Reason == snakeReadShedReason {
+				return MarkSnakeReadShed(converted)
+			}
+		}
 	}
-	return New(vtrpcpb.Code(code), err.Error())
+	return converted
 }

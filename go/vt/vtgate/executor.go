@@ -294,6 +294,8 @@ func (s *streaminResultReceiver) storeResultStats(typ sqlparser.StatementType, q
 	return s.callback(qr)
 }
 
+type streamResultsSentKey struct{}
+
 // StreamExecute executes a streaming query.
 func (e *Executor) StreamExecute(
 	ctx context.Context,
@@ -327,10 +329,10 @@ func (e *Executor) StreamExecute(
 				byteCount := 0
 				if len(qr.Fields) > 0 {
 					result.Fields = qr.Fields
+					seenResults.Store(true)
 					if err := callback(qr.Metadata()); err != nil {
 						return err
 					}
-					seenResults.Store(true)
 				}
 
 				for _, row := range qr.Rows {
@@ -341,8 +343,8 @@ func (e *Executor) StreamExecute(
 					}
 
 					if byteCount >= e.config.StreamSize {
-						err := callback(result)
 						seenResults.Store(true)
+						err := callback(result)
 						result = &sqltypes.Result{}
 						byteCount = 0
 						if err != nil {
@@ -355,6 +357,7 @@ func (e *Executor) StreamExecute(
 		}
 
 		// 4: Execute!
+		ctx = context.WithValue(ctx, streamResultsSentKey{}, &seenResults)
 		err := vc.StreamExecutePrimitive(ctx, plan.Instructions, bindVars, true, func(qr *sqltypes.Result) error {
 			return srr.storeResultStats(plan.QueryType, qr)
 		})

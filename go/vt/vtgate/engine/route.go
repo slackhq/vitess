@@ -139,6 +139,7 @@ type cxtKey int
 
 const (
 	IgnoreReserveTxn cxtKey = iota
+	ReplicaWarmingRead
 )
 
 func (route *Route) executeShards(
@@ -546,7 +547,7 @@ func (route *Route) executeWarmingReplicaRead(ctx context.Context, vcursor VCurs
 				return
 			}
 
-			_, errs := replicaVCursor.ExecuteMultiShard(ctx, route, rss, queries, false /*rollbackOnError*/, false /*canAutocommit*/, route.FetchLastInsertID)
+			_, errs := replicaVCursor.ExecuteMultiShard(context.WithValue(ctx, ReplicaWarmingRead, true), route, rss, queries, false /*rollbackOnError*/, false /*canAutocommit*/, route.FetchLastInsertID)
 			if len(errs) > 0 {
 				log.Warningf("Failed to execute warming replica read: %v", errs)
 			} else {

@@ -19,9 +19,6 @@ package tabletconn
 import (
 	"io"
 
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
-
 	"vitess.io/vitess/go/vt/vterrors"
 
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
@@ -34,11 +31,12 @@ func ErrorFromGRPC(err error) error {
 	if err == nil || err == io.EOF {
 		return nil
 	}
-	code := codes.Unknown
-	if s, ok := status.FromError(err); ok {
-		code = s.Code()
+	decoded := vterrors.FromGRPC(err)
+	converted := vterrors.New(vterrors.Code(decoded), "vttablet: "+decoded.Error())
+	if vterrors.IsSnakeReadShed(decoded) {
+		return vterrors.MarkSnakeReadShed(converted)
 	}
-	return vterrors.Errorf(vtrpcpb.Code(code), "vttablet: %v", err)
+	return converted
 }
 
 // ErrorFromVTRPC converts a *vtrpcpb.RPCError to vtError for

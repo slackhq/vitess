@@ -41,6 +41,7 @@ import (
 	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vtgate/balancer"
 	"vitess.io/vitess/go/vt/vtgate/buffer"
+	"vitess.io/vitess/go/vt/vtgate/engine"
 	"vitess.io/vitess/go/vt/vttablet/queryservice"
 
 	querypb "vitess.io/vitess/go/vt/proto/query"
@@ -303,6 +304,7 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 	}
 
 	bufferedOnce := false
+	retryingSnakeShed := false
 	for i := 0; i < gw.retryCount+1; i++ {
 		// Check if we should buffer PRIMARY queries which failed due to an ongoing failover.
 		// Note: We only buffer once and only "!inTransaction" queries i.e.
@@ -330,6 +332,9 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 
 		tablets := gw.hc.GetHealthyTabletStats(target)
 		if len(tablets) == 0 {
+			if retryingSnakeShed {
+				break
+			}
 			// if we have a keyspace event watcher, check if the reason why our primary is not available is that it's currently being resharded
 			// or if a reparent operation is in progress.
 			// We only check for whether reshard is ongoing or primary is serving or not, only if the target is primary. We don't want to buffer
@@ -399,22 +404,34 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 		tabletLastUsed = th.Tablet
 		// execute
 		if th.Conn == nil {
-			err = vterrors.VT14003(tabletLastUsed)
+			if !retryingSnakeShed {
+				err = vterrors.VT14003(tabletLastUsed)
+			}
 			invalidTablets[topoproto.TabletAliasString(tabletLastUsed.Alias)] = true
 			continue
 		}
 
+		if retryingSnakeShed {
+			resultsSent, _ := ctx.Value(streamResultsSentKey{}).(*atomic.Bool)
+			if ctx.Err() != nil || (resultsSent != nil && resultsSent.Load()) {
+				break
+			}
+		}
 		gw.updateDefaultConnCollation(tabletLastUsed)
 
 		startTime := time.Now()
 		var canRetry bool
 		canRetry, err = inner(ctx, target, th.Conn)
 		gw.updateStats(target, startTime, err)
-		if canRetry {
-			invalidTablets[topoproto.TabletAliasString(tabletLastUsed.Alias)] = true
-			continue
+		if !canRetry {
+			break
 		}
-		break
+		isSnakeShed := vterrors.IsSnakeReadShed(err)
+		if (retryingSnakeShed && !isSnakeShed) || (isSnakeShed && ctx.Value(engine.ReplicaWarmingRead) == true) {
+			break
+		}
+		retryingSnakeShed = isSnakeShed
+		invalidTablets[topoproto.TabletAliasString(tabletLastUsed.Alias)] = true
 	}
 	return NewShardError(err, target)
 }
