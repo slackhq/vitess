@@ -44,10 +44,10 @@ package topo
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"sync"
-	"time"
 
 	"github.com/spf13/pflag"
 	"golang.org/x/sync/semaphore"
@@ -149,48 +149,11 @@ type Server struct {
 	// will read the list of addresses for that cell from the
 	// global cluster and create clients as needed.
 	cellConns map[string]cellConn
-	// cellInfoCacheTTL starts as CellInfoCacheTTL when the Server is created; SetCellInfoCacheTTL changes it
-	// (vttablet exposes it on /debug/env as TopoCellInfoCacheTTL).
-	cellInfoCacheTTL time.Duration
-	// cellInfoReads holds, per cell, the last CellInfo that cellReaderFor read, which it trusts for
-	// cellInfoCacheTTL. ConnForCell does not use it.
-	cellInfoReads map[string]cellInfoRead
-	// cellInfoGenerations counts each cell's expireCellInfo calls, so that a cellReaderFor whose CellInfo read
-	// started before an expiry does not mark its result as fresh.
-	cellInfoGenerations map[string]uint64
-	// cellInfoRefreshes lets one cellReaderFor at a time read each cell's CellInfo, so that each read starts
-	// after the last one was applied and sees a CellInfo at least as new.
-	cellInfoRefreshes map[string]*semaphore.Weighted
-	// cellNames is the last list of cells that cellNamesFor read, which it trusts for cellInfoCacheTTL.
-	// GetCellInfoNames does not use it.
-	cellNames cellNamesRead
-	// cellNamesGeneration counts expireCellNames calls, so that a cellNamesFor whose read started before an
-	// expiry does not mark its result as fresh.
-	cellNamesGeneration uint64
-	// closed is set by Close, after which cellReaderFor and cellNamesFor fail instead of reading from the
-	// closed global connection.
-	closed bool
 }
 
 type cellConn struct {
 	cellInfo *topodata.CellInfo
 	conn     Conn
-}
-
-type cellInfoRead struct {
-	cellInfo *topodata.CellInfo
-	// readStart is when the read of cellInfo started, which the TTL counts from.
-	readStart time.Time
-	// expired makes the next cellReaderFor read the cell's CellInfo again, regardless of readStart.
-	expired bool
-}
-
-type cellNamesRead struct {
-	names []string
-	// readStart is when the read of names started, which the TTL counts from. It is zero before the first read.
-	readStart time.Time
-	// expired makes the next cellNamesFor read the list of cells again, regardless of readStart.
-	expired bool
 }
 
 type cellsToAliasesMap struct {
@@ -223,15 +186,6 @@ var (
 
 	// Default read concurrency to use in order to avoid overhwelming the topo server.
 	DefaultReadConcurrency int64 = 32
-
-	// CellInfoCacheTTL is how long reads that tolerate a stale cell location, such as the tablet throttler's
-	// inventory reads through StaleTolerantView, reuse the list of cells and a cell's CellInfo before reading
-	// them from the global topo again; 0 reads them on every call. ConnForCell and GetCellInfoNames always read
-	// them. Both only change when a cell is added, removed, or pointed at a different topo server, so re-reading
-	// them costs a global read per cell-local read, and a global list per inventory refresh, for a change that
-	// is almost never there. With a TTL, these reads notice a cell added, re-pointed or deleted by another
-	// process up to this long later, and until then miss the new cell or read from the cell's old topo server.
-	CellInfoCacheTTL time.Duration
 )
 
 func init() {
@@ -245,24 +199,6 @@ func registerTopoFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&topoGlobalServerAddress, "topo_global_server_address", topoGlobalServerAddress, "the address of the global topology server")
 	fs.StringVar(&topoGlobalRoot, "topo_global_root", topoGlobalRoot, "the path of the global topology data in the global topology server")
 	fs.Int64Var(&DefaultReadConcurrency, "topo_read_concurrency", DefaultReadConcurrency, "Maximum concurrency of topo reads per global or local cell.")
-	fs.DurationVar(&CellInfoCacheTTL, "topo-cell-info-cache-ttl", CellInfoCacheTTL, "How long reads that tolerate a stale cell location, such as the tablet throttler's tablet inventory, reuse the list of cells and a cell's CellInfo before reading them from the global topo again; 0 reads them on every call. Until they are read again, these reads do not notice a cell added, re-pointed or deleted by another process, and keep reading from the cell's old topo server.")
-}
-
-// CellInfoCacheTTL returns how long ts's StaleTolerantView reuses a cell's CellInfo; 0 means it reads the
-// CellInfo from the global topo on every call.
-func (ts *Server) CellInfoCacheTTL() time.Duration {
-	ts.mu.Lock()
-	defer ts.mu.Unlock()
-	return ts.cellInfoCacheTTL
-}
-
-// SetCellInfoCacheTTL changes how long ts's StaleTolerantView reuses a cell's CellInfo, for reads that start
-// after the call. CellInfo already cached keeps its read time, so lowering the TTL expires it sooner and
-// raising the TTL keeps it longer; 0 or less turns the cache off without clearing it.
-func (ts *Server) SetCellInfoCacheTTL(ttl time.Duration) {
-	ts.mu.Lock()
-	defer ts.mu.Unlock()
-	ts.cellInfoCacheTTL = ttl
 }
 
 // RegisterFactory registers a Factory for an implementation for a Server.
@@ -297,14 +233,10 @@ func NewWithFactory(factory Factory, serverAddress, root string) (*Server, error
 	}
 
 	return &Server{
-		globalCell:          conn,
-		globalReadOnlyCell:  connReadOnly,
-		factory:             factory,
-		cellConns:           make(map[string]cellConn),
-		cellInfoCacheTTL:    CellInfoCacheTTL,
-		cellInfoReads:       make(map[string]cellInfoRead),
-		cellInfoGenerations: make(map[string]uint64),
-		cellInfoRefreshes:   make(map[string]*semaphore.Weighted),
+		globalCell:         conn,
+		globalReadOnlyCell: connReadOnly,
+		factory:            factory,
+		cellConns:          make(map[string]cellConn),
 	}, nil
 }
 
@@ -352,20 +284,31 @@ func (ts *Server) ConnForCell(ctx context.Context, cell string) (Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	return ts.connForCellInfo(cell, ci, true /*replace*/)
+}
 
+// errCellConnReplaced is returned by connForCellInfo when the cell's cached
+// connection points elsewhere than the given CellInfo and replace is false.
+var errCellConnReplaced = errors.New("the cell's connection was replaced since its CellInfo was read")
+
+// connForCellInfo returns the connection to the topo server that ci
+// describes: the cached connection for the cell if it already points at
+// ci's address and root, or a new connection if the cell has none yet. If
+// the cached connection points elsewhere, the cell was re-pointed, and the
+// new connection replaces it when replace is set, as for a CellInfo just
+// read; otherwise ci may be the older of the two, and the caller gets
+// errCellConnReplaced rather than a superseded connection reinstalled.
+func (ts *Server) connForCellInfo(cell string, ci *topodata.CellInfo, replace bool) (Conn, error) {
 	// Return a cached client if present.
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	return ts.connForCellInfoLocked(cell, ci)
-}
-
-// connForCellInfoLocked returns the cell's cached connection if it is to the topo server ci points at, and
-// otherwise connects to that server and caches the new connection. ts.mu must be held.
-func (ts *Server) connForCellInfoLocked(cell string, ci *topodata.CellInfo) (Conn, error) {
 	cc, cached := ts.cellConns[cell]
 	if cached && ci.ServerAddress == cc.cellInfo.ServerAddress && ci.Root == cc.cellInfo.Root {
 		// Client exists in cache, for the same ServerAddress and Root as the cell has now.
 		return cc.conn, nil
+	}
+	if cached && !replace {
+		return nil, errCellConnReplaced
 	}
 
 	// Either we have no client for the cell yet, or the cell name was re-used with a different ServerAddress
@@ -396,6 +339,54 @@ func (ts *Server) connForCellInfoLocked(cell string, ci *topodata.CellInfo) (Con
 		return nil, NewError(NoNode, err.Error())
 	default:
 		return nil, vterrors.Wrap(err, fmt.Sprintf("failed to create topo connection to %v, %v", ci.ServerAddress, ci.Root))
+	}
+}
+
+// cellReader is the part of a cell's connection that a read that spans
+// cells uses. A connection chosen from a CellInfo read earlier in the same
+// call can read, but not write or lock: the type enforces it.
+type cellReader interface {
+	Get(ctx context.Context, filePath string) ([]byte, Version, error)
+}
+
+// connForCellFunc returns the connection to read a cell with. readerForCell
+// is ConnForCell; connForCellInfos returns one that reads no CellInfo.
+type connForCellFunc func(ctx context.Context, cell string) (cellReader, error)
+
+// readerForCell is ConnForCell as a connForCellFunc.
+func (ts *Server) readerForCell(ctx context.Context, cell string) (cellReader, error) {
+	return ts.ConnForCell(ctx, cell)
+}
+
+// connForCellInfos returns a connForCellFunc that connects to cells from
+// one read of their CellInfo records rather than reading each cell's
+// CellInfo from the global topo server. A read that spans cells, such as
+// the tablets of a shard, reads the records once with readCellInfos and
+// connects to every cell from them, as ConnForCell would from the records
+// it reads. A cell whose record could not be read gets the error of that
+// read, and a cell with no record a NoNode error, as ConnForCell would
+// return.
+func (ts *Server) connForCellInfos(cis *cellInfos) connForCellFunc {
+	return func(ctx context.Context, cell string) (cellReader, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if cell == GlobalCell {
+			return ts.globalCell, nil
+		}
+		ci, err := cis.get(ctx, cell)
+		if err != nil {
+			return nil, err
+		}
+		conn, err := ts.connForCellInfo(cell, ci, false /*replace*/)
+		if errors.Is(err, errCellConnReplaced) {
+			// Another caller connected to the cell at another address or
+			// root since the record was read, so ci may be superseded.
+			// Read it again, as ConnForCell does, rather than reinstall
+			// it over the newer connection.
+			return ts.ConnForCell(ctx, cell)
+		}
+		return conn, err
 	}
 }
 
@@ -430,9 +421,6 @@ func GetAliasByCell(ctx context.Context, ts *Server, cell string) string {
 // Close will close all connections to underlying topo Server.
 // It will nil all member variables, so any further access will panic.
 func (ts *Server) Close() {
-	ts.mu.Lock()
-	defer ts.mu.Unlock()
-	ts.closed = true
 	if ts.globalCell != nil {
 		ts.globalCell.Close()
 	}
@@ -441,6 +429,8 @@ func (ts *Server) Close() {
 	}
 	ts.globalCell = nil
 	ts.globalReadOnlyCell = nil
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
 	for _, cc := range ts.cellConns {
 		cc.conn.Close()
 	}
