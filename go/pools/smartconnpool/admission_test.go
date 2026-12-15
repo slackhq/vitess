@@ -19,6 +19,7 @@ package smartconnpool
 import (
 	"context"
 	"expvar"
+	"math"
 	"testing"
 	"time"
 	"unsafe"
@@ -37,12 +38,17 @@ type admissionTestPool struct {
 
 func newAdmissionTestPool(t *testing.T, capacity, tokens, longLane int64, poolConfig PoolConfig) admissionTestPool {
 	t.Helper()
+	return openAdmissionTestPool(t, capacity, poolConfig, AdmissionConfig{Enabled: true, Tokens: tokens, LongLane: longLane})
+}
+
+func openAdmissionTestPool(t *testing.T, capacity int64, poolConfig PoolConfig, admission AdmissionConfig) admissionTestPool {
+	t.Helper()
 	state := &TestState{}
 	pool := NewPool(&Config[*TestConn]{
 		Capacity:   capacity,
 		PoolName:   "ConnPool",
 		PoolConfig: poolConfig,
-		Admission:  AdmissionConfig{Enabled: true, Tokens: tokens, LongLane: longLane},
+		Admission:  admission,
 	}).Open(newConnector(state), nil)
 	t.Cleanup(func() {
 		assert.Zero(t, pool.AdmissionStrandedWaitTime(), "stranded wait time")
@@ -640,13 +646,28 @@ func TestAdmissionStats(t *testing.T) {
 	held := p.mustGet(t, nil)
 	escaped := p.mustGet(t, nil)
 	require.True(t, escaped.Escape())
+	p.admission.stall.refusals[refusedBackstop].Store(4)
+	p.admission.stall.refusals[refusedLongLaneFull].Store(2)
+	p.admission.stall.fires.Store(7)
+	p.admission.stall.meanNs.Store(math.Float64bits(float64(3 * time.Millisecond)))
+	p.admission.stall.samples.Store(5)
 
 	for name, want := range map[string]string{
-		"AdmissionStatsPoolAdmissionTokenLimit":       `{"AdmissionStatsTest": 3}`,
-		"AdmissionStatsPoolAdmissionTokensInUse":      `{"AdmissionStatsTest": 1}`,
-		"AdmissionStatsPoolAdmissionLongLaneLimit":    `{"AdmissionStatsTest": 2}`,
-		"AdmissionStatsPoolAdmissionLongLaneInUse":    `{"AdmissionStatsTest": 1}`,
-		"AdmissionStatsPoolAdmissionEscapes":          `{"AdmissionStatsTest": 1}`,
+		"AdmissionStatsPoolAdmissionTokenLimit":      `{"AdmissionStatsTest": 3}`,
+		"AdmissionStatsPoolAdmissionTokensInUse":     `{"AdmissionStatsTest": 1}`,
+		"AdmissionStatsPoolAdmissionLongLaneLimit":   `{"AdmissionStatsTest": 2}`,
+		"AdmissionStatsPoolAdmissionLongLaneInUse":   `{"AdmissionStatsTest": 1}`,
+		"AdmissionStatsPoolAdmissionEscapes":         `{"AdmissionStatsTest": 1}`,
+		"AdmissionStatsPoolAdmissionStallTimerFires": `{"AdmissionStatsTest": 7}`,
+		"AdmissionStatsPoolAdmissionCalmMean":        `{"AdmissionStatsTest": 3000000}`,
+		"AdmissionStatsPoolAdmissionCalmSamples":     `{"AdmissionStatsTest": 5}`,
+		"AdmissionStatsPoolAdmissionEscapeRefusals": `{
+			"AdmissionStatsTest.long_lane_full": 2,
+			"AdmissionStatsTest.backstop": 4,
+			"AdmissionStatsTest.lock": 0,
+			"AdmissionStatsTest.admission_off": 0,
+			"AdmissionStatsTest.no_token": 0
+		}`,
 		"AdmissionStatsPoolAdmissionStrandedWaitTime": `{"AdmissionStatsTest": 0}`,
 	} {
 		v := expvar.Get(name)

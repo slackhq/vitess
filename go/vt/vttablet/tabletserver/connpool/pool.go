@@ -79,10 +79,15 @@ func admissionConfig(env tabletenv.Env, poolName string) smartconnpool.Admission
 	}
 	admission := config.LoadshedOltpReadAdmission
 	return smartconnpool.AdmissionConfig{
-		Enabled:    admission.IsEnabled(),
-		Toggleable: true,
-		Tokens:     int64(admission.FixedTokens),
-		LongLane:   int64(admission.LongLaneLimit(runtime.GOMAXPROCS(0))),
+		Enabled:        admission.IsEnabled(),
+		Toggleable:     true,
+		Tokens:         int64(admission.FixedTokens),
+		LongLane:       int64(admission.LongLaneLimit(runtime.GOMAXPROCS(0))),
+		StallTimer:     admission.StallTimer,
+		StallMultiple:  admission.StallMultiple,
+		MeanDecay:      admission.MeanDecay,
+		MeanSeed:       admission.MeanSeed,
+		EscapeBackstop: admission.EscapeBackstop,
 	}
 }
 
@@ -196,6 +201,7 @@ func (cp *Pool) GetWithPriority(ctx context.Context, setting *smartconnpool.Sett
 	if err != nil {
 		return nil, err
 	}
+	conn.Conn.pooled = conn
 	if cp.getConnTime != nil {
 		if setting == nil {
 			cp.getConnTime.Record(getWithoutS, start)

@@ -169,6 +169,9 @@ func TestDebugEnvLoadshedParamsListed(t *testing.T) {
 		"LoadshedOltpReadAdmissionFixedTokens",
 		"LoadshedOltpReadAdmissionLongLane",
 		"LoadshedOltpReadAdmissionLongLaneMin",
+		"LoadshedOltpReadAdmissionStallTimer",
+		"LoadshedOltpReadAdmissionStallMultiple",
+		"LoadshedOltpReadAdmissionEscapeBackstop",
 	} {
 		_, ok := names[want]
 		assert.Truef(t, ok, "getVars should list %s", want)
@@ -222,12 +225,20 @@ func TestDebugEnvOltpReadAdmissionRejectsInvalidValues(t *testing.T) {
 		value string
 	}{
 		{name: "LoadshedOltpReadAdmissionMode", value: "shadow"},
-		{name: "LoadshedOltpReadAdmissionFixedTokens", value: "0"},
+		{name: "LoadshedOltpReadAdmissionFixedTokens", value: "-1"},
 		{name: "LoadshedOltpReadAdmissionFixedTokens", value: strconv.Itoa(tsv.Config().OltpReadPool.Size + 1)},
 		{name: "LoadshedOltpReadAdmissionFixedTokens", value: "x"},
 		{name: "LoadshedOltpReadAdmissionLongLane", value: "-1"},
 		{name: "LoadshedOltpReadAdmissionLongLaneMin", value: "-1"},
 		{name: "LoadshedOltpReadAdmissionLongLaneMin", value: "x"},
+		{name: "LoadshedOltpReadAdmissionStallTimer", value: "true"},
+		{name: "LoadshedOltpReadAdmissionStallMultiple", value: "0"},
+		{name: "LoadshedOltpReadAdmissionStallMultiple", value: "-1"},
+		{name: "LoadshedOltpReadAdmissionStallMultiple", value: "NaN"},
+		{name: "LoadshedOltpReadAdmissionStallMultiple", value: "x"},
+		{name: "LoadshedOltpReadAdmissionEscapeBackstop", value: "-0.5"},
+		{name: "LoadshedOltpReadAdmissionEscapeBackstop", value: "NaN"},
+		{name: "LoadshedOltpReadAdmissionEscapeBackstop", value: "x"},
 	} {
 		w := postVarResponse(tsv, test.name, test.value)
 		assert.Equalf(t, http.StatusBadRequest, w.Code, "%s=%s", test.name, test.value)
@@ -235,7 +246,89 @@ func TestDebugEnvOltpReadAdmissionRejectsInvalidValues(t *testing.T) {
 		assert.Equal(t, int64(2), pool.AdmissionTokenLimit())
 		assert.Equal(t, longLane, pool.AdmissionLongLaneLimit())
 		assert.Equal(t, 5, tsv.OltpReadAdmissionLongLaneMin())
+		assert.False(t, pool.AdmissionStallTimer())
+		assert.Equal(t, 2.0, pool.AdmissionStallMultiple())
+		assert.Equal(t, 4.0, pool.AdmissionEscapeBackstop())
+		assert.Equal(t, 2.0, tsv.Config().LoadshedOltpReadAdmission.StallMultiple)
+		assert.Equal(t, 4.0, tsv.Config().LoadshedOltpReadAdmission.EscapeBackstop)
 	}
+}
+
+func TestDebugEnvOltpReadAdmissionStallTimer(t *testing.T) {
+	tsv := newDebugEnvTabletServer(t)
+	pool := tsv.qe.conns
+	cfg := &tsv.Config().LoadshedOltpReadAdmission
+
+	assert.Equal(t, "off", tsv.OltpReadAdmissionStallTimer())
+	assert.Equal(t, 2.0, tsv.OltpReadAdmissionStallMultiple())
+	assert.Equal(t, 4.0, tsv.OltpReadAdmissionEscapeBackstop())
+
+	postVar(t, tsv, "LoadshedOltpReadAdmissionStallTimer", "on")
+	assert.True(t, pool.AdmissionStallTimer())
+	assert.True(t, cfg.StallTimer)
+	assert.Equal(t, "on", tsv.OltpReadAdmissionStallTimer())
+
+	postVar(t, tsv, "LoadshedOltpReadAdmissionStallMultiple", "3.5")
+	assert.Equal(t, 3.5, pool.AdmissionStallMultiple())
+	assert.Equal(t, 3.5, cfg.StallMultiple)
+
+	postVar(t, tsv, "LoadshedOltpReadAdmissionEscapeBackstop", "1.5")
+	assert.Equal(t, 1.5, pool.AdmissionEscapeBackstop())
+	assert.Equal(t, 1.5, cfg.EscapeBackstop)
+
+	postVar(t, tsv, "LoadshedOltpReadAdmissionEscapeBackstop", "0")
+	assert.Zero(t, pool.AdmissionEscapeBackstop())
+	assert.Zero(t, cfg.EscapeBackstop)
+
+	listed := make(map[string]string)
+	for _, v := range getVars(tsv) {
+		listed[v.Name] = v.Value
+	}
+	assert.Equal(t, "on", listed["LoadshedOltpReadAdmissionStallTimer"])
+	assert.Equal(t, "3.5", listed["LoadshedOltpReadAdmissionStallMultiple"])
+	assert.Equal(t, "0", listed["LoadshedOltpReadAdmissionEscapeBackstop"])
+
+	postVar(t, tsv, "LoadshedOltpReadAdmissionStallTimer", "off")
+	assert.False(t, pool.AdmissionStallTimer())
+	assert.False(t, cfg.StallTimer)
+}
+
+func TestDebugEnvOltpReadAdmissionZeroTokens(t *testing.T) {
+	tsv := newDebugEnvTabletServer(t)
+	pool := tsv.qe.conns
+	cfg := &tsv.Config().LoadshedOltpReadAdmission
+
+	// Zero tokens are allowed while admission is off.
+	postVar(t, tsv, "LoadshedOltpReadAdmissionFixedTokens", "3")
+	postVar(t, tsv, "LoadshedOltpReadAdmissionFixedTokens", "0")
+	assert.Zero(t, pool.AdmissionTokenLimit())
+	assert.Zero(t, cfg.FixedTokens)
+
+	// Enabling with zero tokens is refused.
+	w := postVarResponse(tsv, "LoadshedOltpReadAdmissionMode", "enabled")
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), "admission fixed tokens must be > 0")
+	assert.False(t, pool.AdmissionEnabled())
+	assert.Equal(t, tabletenv.AdmissionModeOff, cfg.Mode)
+
+	// Zero tokens are refused while admission is enabled.
+	postVar(t, tsv, "LoadshedOltpReadAdmissionFixedTokens", "3")
+	postVar(t, tsv, "LoadshedOltpReadAdmissionMode", "enabled")
+	w = postVarResponse(tsv, "LoadshedOltpReadAdmissionFixedTokens", "0")
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), "while admission is enabled")
+	assert.Equal(t, int64(3), pool.AdmissionTokenLimit())
+	assert.Equal(t, 3, cfg.FixedTokens)
+
+	// Once admission is off again, zero tokens are allowed.
+	postVar(t, tsv, "LoadshedOltpReadAdmissionMode", "off")
+	postVar(t, tsv, "LoadshedOltpReadAdmissionFixedTokens", "0")
+	assert.Zero(t, pool.AdmissionTokenLimit())
+	assert.Zero(t, cfg.FixedTokens)
+
+	w = postVarResponse(tsv, "LoadshedOltpReadAdmissionFixedTokens", "-1")
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Zero(t, pool.AdmissionTokenLimit())
 }
 
 // The pool in these tests is closed, so FixedTokens is checked against the

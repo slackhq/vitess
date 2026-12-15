@@ -36,6 +36,23 @@ type AdmissionConfig struct {
 	Tokens int64
 	// LongLane is the most escaped connections the pool allows at once.
 	LongLane int64
+	// StallTimer turns the stall timer on: a query armed with StartStallTimer
+	// escapes its connection once it has run StallMultiple times the calm mean.
+	StallTimer bool
+	// StallMultiple is how many calm means an armed query runs before its
+	// stall timer fires.
+	StallMultiple float64
+	// MeanDecay is the time constant of the calm mean. 0 makes the calm mean
+	// the latest calm sample.
+	MeanDecay time.Duration
+	// MeanSeed is the calm mean before the first calm sample.
+	MeanSeed time.Duration
+	// EscapeBackstop refuses escapes while the host's runnable threads are at
+	// least EscapeBackstop times GOMAXPROCS. 0 turns the backstop off.
+	EscapeBackstop float64
+	// Runnable returns the host's runnable thread count, or false when it
+	// can't be read. nil reads it from /proc/loadavg.
+	Runnable func() (int64, bool)
 }
 
 const (
@@ -50,6 +67,8 @@ type admission struct {
 	inUse    atomic.Int64
 	longLane atomic.Int64
 	escaped  atomic.Int64
+
+	stall stallState
 
 	escapes       atomic.Int64
 	strandedNs    atomic.Int64
@@ -68,6 +87,7 @@ func newAdmission(config AdmissionConfig) *admission {
 	a.enabled.Store(config.Enabled)
 	a.limit.Store(max(config.Tokens, 0))
 	a.longLane.Store(max(config.LongLane, 0))
+	a.stall.init(config)
 	return a
 }
 
@@ -195,18 +215,40 @@ func (pool *ConnPool[C]) SetAdmissionLongLane(limit int64) {
 // Escape moves a borrowed connection that holds a token to the long lane: it
 // gives its token back and keeps its connection, which then counts only
 // against capacity. It returns false, and the connection keeps its token, when
-// admission is off, the connection holds no token, or the long lane is full.
-// Only the borrower may call it, before Recycle or Taint.
+// admission is off, the connection holds no token, the long lane is full, or
+// the host is over the escape backstop. Only the borrower may call it, before
+// Recycle or Taint. The one other caller is the stall timer the borrower arms
+// with StartStallTimer, which escapes the connection from its own goroutine
+// only until the borrower's StopStallTimer returns.
 func (dbc *Pooled[C]) Escape() bool {
-	pool := dbc.pool
-	if pool == nil || !pool.admissionOn() || dbc.hold.Load() != holdToken {
+	if dbc.escape() != escapeOK {
 		return false
 	}
+	dbc.pool.admitWaiters()
+	return true
+}
+
+// escape is Escape without serving the waiters the freed token can admit. It
+// returns escapeOK, or the reason it refused.
+func (dbc *Pooled[C]) escape() escapeResult {
+	pool := dbc.pool
+	if pool == nil || !pool.admissionOn() {
+		return refusedAdmissionOff
+	}
+	if dbc.hold.Load() != holdToken {
+		return refusedNoToken
+	}
 	a := pool.admission
+	if a.escaped.Load() >= a.longLane.Load() {
+		return refusedLongLaneFull
+	}
+	if a.stall.overBackstop() {
+		return refusedBackstop
+	}
 	for {
 		n := a.escaped.Load()
 		if n >= a.longLane.Load() {
-			return false
+			return refusedLongLaneFull
 		}
 		if a.escaped.CompareAndSwap(n, n+1) {
 			break
@@ -214,11 +256,11 @@ func (dbc *Pooled[C]) Escape() bool {
 	}
 	if !dbc.hold.CompareAndSwap(holdToken, holdEscaped) {
 		a.escaped.Add(-1)
-		return false
+		return refusedNoToken
 	}
 	a.escapes.Add(1)
-	pool.releaseHold(holdToken)
-	return true
+	a.inUse.Add(-1)
+	return escapeOK
 }
 
 func (pool *ConnPool[C]) releaseHold(hold int32) {

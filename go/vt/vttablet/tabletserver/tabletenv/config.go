@@ -245,6 +245,11 @@ func registerAdmissionFlags(fs *pflag.FlagSet, pool string, cfg *AdmissionConfig
 	fs.IntVar(&cfg.FixedTokens, "loadshed-"+pool+"-admission-fixed-tokens", defaultCfg.FixedTokens, "Token limit for "+pool+" admission. Required above 0 when admission is enabled.")
 	fs.IntVar(&cfg.LongLane, "loadshed-"+pool+"-admission-long-lane", defaultCfg.LongLane, "Escaped "+pool+" queries allowed at once, per CPU.")
 	fs.IntVar(&cfg.LongLaneMin, "loadshed-"+pool+"-admission-long-lane-min", defaultCfg.LongLaneMin, "Minimum escaped "+pool+" queries allowed at once, whatever the CPU count.")
+	fs.BoolVar(&cfg.StallTimer, "loadshed-"+pool+"-admission-stall-timer", defaultCfg.StallTimer, "Escape "+pool+" queries that run longer than the stall multiple times the calm mean to the long lane.")
+	fs.Float64Var(&cfg.StallMultiple, "loadshed-"+pool+"-admission-stall-multiple", defaultCfg.StallMultiple, "How many calm means an "+pool+" query runs before its stall timer fires. Must be > 0.")
+	fs.DurationVar(&cfg.MeanDecay, "loadshed-"+pool+"-admission-mean-decay", defaultCfg.MeanDecay, "Time constant of the time-decayed calm mean of "+pool+" query times. Must be > 0.")
+	fs.DurationVar(&cfg.MeanSeed, "loadshed-"+pool+"-admission-mean-seed", defaultCfg.MeanSeed, "Calm mean of "+pool+" query times before any query is sampled. Must be > 0.")
+	fs.Float64Var(&cfg.EscapeBackstop, "loadshed-"+pool+"-admission-escape-backstop", defaultCfg.EscapeBackstop, "Refuse "+pool+" escapes while the host's runnable threads are at least this many times GOMAXPROCS. 0 means no backstop.")
 }
 
 func registerLoadshedFlags(fs *pflag.FlagSet, pool string, cfg *LoadshedConfig, defaultCfg LoadshedConfig) {
@@ -499,10 +504,15 @@ type (
 
 	// AdmissionConfig configures token admission for a read pool.
 	AdmissionConfig struct {
-		Mode        AdmissionMode
-		FixedTokens int
-		LongLane    int
-		LongLaneMin int
+		Mode           AdmissionMode
+		FixedTokens    int
+		LongLane       int
+		LongLaneMin    int
+		StallTimer     bool
+		StallMultiple  float64
+		MeanDecay      time.Duration
+		MeanSeed       time.Duration
+		EscapeBackstop float64
 	}
 )
 
@@ -548,6 +558,18 @@ func (c *TabletConfig) verifyAdmissionConfig() error {
 	}
 	if cfg.FixedTokens < 0 {
 		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--loadshed-oltp-read-admission-fixed-tokens must be >= 0 (specified value: %d)", cfg.FixedTokens)
+	}
+	if !(cfg.StallMultiple > 0) {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--loadshed-oltp-read-admission-stall-multiple must be > 0 (specified value: %v)", cfg.StallMultiple)
+	}
+	if cfg.MeanDecay <= 0 {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--loadshed-oltp-read-admission-mean-decay must be > 0 (specified value: %v)", cfg.MeanDecay)
+	}
+	if cfg.MeanSeed <= 0 {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--loadshed-oltp-read-admission-mean-seed must be > 0 (specified value: %v)", cfg.MeanSeed)
+	}
+	if !(cfg.EscapeBackstop >= 0) {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--loadshed-oltp-read-admission-escape-backstop must be >= 0 (specified value: %v)", cfg.EscapeBackstop)
 	}
 	if !cfg.IsEnabled() {
 		return nil
@@ -1544,9 +1566,13 @@ var defaultConfig = TabletConfig{
 	LoadshedOltpRead:                defaultLoadshedConfig(5 * time.Millisecond),
 	LoadshedOltpReadDefaultPriority: sqlparser.MaxPriorityValue,
 	LoadshedOltpReadAdmission: AdmissionConfig{
-		Mode:        AdmissionModeOff,
-		LongLane:    4,
-		LongLaneMin: 48,
+		Mode:           AdmissionModeOff,
+		LongLane:       4,
+		LongLaneMin:    48,
+		StallMultiple:  2,
+		MeanDecay:      time.Minute,
+		MeanSeed:       2 * time.Millisecond,
+		EscapeBackstop: 4,
 	},
 	LoadshedOlapRead:                defaultLoadshedConfig(5 * time.Millisecond),
 	LoadshedOlapReadDefaultPriority: sqlparser.MaxPriorityValue,

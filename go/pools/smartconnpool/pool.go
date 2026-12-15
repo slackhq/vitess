@@ -1115,6 +1115,18 @@ func (pool *ConnPool[C]) RegisterStats(stats *servenv.Exporter, name string) {
 	stats.NewCounterFunc(name+"AdmissionEscapes", "Tablet server conn pool admission escapes", func() int64 {
 		return pool.AdmissionEscapes()
 	})
+	stats.NewCountersFuncWithMultiLabels(name+"AdmissionEscapeRefusals", "Tablet server conn pool admission stall timer fires that could not escape, by reason", []string{"Reason"}, func() map[string]int64 {
+		return pool.AdmissionEscapeRefusals()
+	})
+	stats.NewCounterFunc(name+"AdmissionStallTimerFires", "Tablet server conn pool admission stall timer fires", func() int64 {
+		return pool.AdmissionStallTimerFires()
+	})
+	stats.NewGaugeDurationFunc(name+"AdmissionCalmMean", "Tablet server conn pool admission time-decayed mean query time while calm", func() time.Duration {
+		return pool.AdmissionCalmMean()
+	})
+	stats.NewCounterFunc(name+"AdmissionCalmSamples", "Tablet server conn pool admission query times sampled into the calm mean", func() int64 {
+		return pool.AdmissionCalmSamples()
+	})
 	stats.NewCounterDurationFunc(name+"AdmissionStrandedWaitTime", "Tablet server conn pool time waiters were queued while a token and a connection were free", func() time.Duration {
 		return pool.AdmissionStrandedWaitTime()
 	})

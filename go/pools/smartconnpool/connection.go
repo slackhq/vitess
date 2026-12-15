@@ -36,6 +36,7 @@ type Pooled[C Connection] struct {
 	timeUsed    timestamp
 	pool        *ConnPool[C]
 	hold        atomic.Int32
+	stall       *stallTimer
 
 	Conn C
 }

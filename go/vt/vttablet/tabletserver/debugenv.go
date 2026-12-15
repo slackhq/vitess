@@ -262,6 +262,12 @@ func handlePost(tsv *TabletServer, w http.ResponseWriter, r *http.Request) {
 		err = setIntValWithError(tsv.SetOltpReadAdmissionLongLane)
 	case "LoadshedOltpReadAdmissionLongLaneMin":
 		err = setIntValWithError(tsv.SetOltpReadAdmissionLongLaneMin)
+	case "LoadshedOltpReadAdmissionStallTimer":
+		err = setStringVal(tsv.SetOltpReadAdmissionStallTimer)
+	case "LoadshedOltpReadAdmissionStallMultiple":
+		err = setFloat64ValWithError(tsv.SetOltpReadAdmissionStallMultiple)
+	case "LoadshedOltpReadAdmissionEscapeBackstop":
+		err = setFloat64ValWithError(tsv.SetOltpReadAdmissionEscapeBackstop)
 	case "TopoCellInfoCacheTTL":
 		err = setDurationVal(tsv.topoServer.SetCellInfoCacheTTL)
 	case "Consolidator":
@@ -324,6 +330,9 @@ func getVars(tsv *TabletServer) []envValue {
 	vars = addVar(vars, "LoadshedOltpReadAdmissionFixedTokens", tsv.OltpReadAdmissionFixedTokens)
 	vars = addVar(vars, "LoadshedOltpReadAdmissionLongLane", tsv.OltpReadAdmissionLongLane)
 	vars = addVar(vars, "LoadshedOltpReadAdmissionLongLaneMin", tsv.OltpReadAdmissionLongLaneMin)
+	vars = addVar(vars, "LoadshedOltpReadAdmissionStallTimer", tsv.OltpReadAdmissionStallTimer)
+	vars = addVar(vars, "LoadshedOltpReadAdmissionStallMultiple", tsv.OltpReadAdmissionStallMultiple)
+	vars = addVar(vars, "LoadshedOltpReadAdmissionEscapeBackstop", tsv.OltpReadAdmissionEscapeBackstop)
 	addLoadshedVars("LoadshedOlapRead", &tsv.Config().LoadshedOlapRead)
 	addLoadshedVars("LoadshedTx", &tsv.Config().LoadshedTx)
 	vars = addVar(vars, "TopoCellInfoCacheTTL", tsv.topoServer.CellInfoCacheTTL)

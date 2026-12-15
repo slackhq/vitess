@@ -280,6 +280,8 @@ func TestAdmissionStress(t *testing.T) {
 		close      bool
 		// toggleAdmission turns admission on and off between and during rounds.
 		toggleAdmission bool
+		// stall arms stall timers that fire during some borrows.
+		stall bool
 	}{
 		{name: "snake off"},
 		{name: "snake shadow", poolConfig: newMutableTestPoolConfig(loadshed.ModeShadow)},
@@ -287,6 +289,7 @@ func TestAdmissionStress(t *testing.T) {
 		{name: "snake toggling", poolConfig: newMutableTestPoolConfig(loadshed.ModeOff), toggle: true},
 		{name: "admission toggling", poolConfig: newMutableTestPoolConfig(loadshed.ModeEnabled), toggleAdmission: true},
 		{name: "pool close", close: true},
+		{name: "stall timer", poolConfig: newMutableTestPoolConfig(loadshed.ModeEnabled), toggleAdmission: true, stall: true},
 	}
 
 	for _, tt := range tests {
@@ -295,14 +298,23 @@ func TestAdmissionStress(t *testing.T) {
 				Capacity:   capacity,
 				PoolName:   "ConnPool",
 				PoolConfig: tt.poolConfig,
-				Admission:  AdmissionConfig{Enabled: true, Toggleable: tt.toggleAdmission, Tokens: tokens, LongLane: longLane},
+				Admission: AdmissionConfig{
+					Enabled:       true,
+					Toggleable:    tt.toggleAdmission,
+					Tokens:        tokens,
+					LongLane:      longLane,
+					StallTimer:    tt.stall,
+					StallMultiple: 2,
+					MeanDecay:     time.Minute,
+					MeanSeed:      10 * time.Microsecond,
+				},
 			}).Open(connect, nil)
 			t.Cleanup(pool.Close)
 
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
 			stopAt := time.Now().Add(duration)
-			var completed, escapes atomic.Int64
+			var completed, escapes, stalls atomic.Int64
 			closed := false
 
 			// Each round ends with no outside calls into the pool, so a waiter whose
@@ -315,6 +327,9 @@ func TestAdmissionStress(t *testing.T) {
 				}
 				if tt.toggleAdmission {
 					require.NoError(t, pool.SetAdmissionEnabled(round%2 == 0))
+				}
+				if tt.stall {
+					pool.SetAdmissionStallTimer(round%5 != 0)
 				}
 
 				var wg errgroup.Group
@@ -365,13 +380,30 @@ func TestAdmissionStress(t *testing.T) {
 								conn.Recycle()
 								return fmt.Errorf("owner race: %d with %d", tid, previousOwner)
 							}
-							if (i+w+round)%3 == 0 && conn.Escape() {
+							hold := conn.hold.Load()
+							armed := tt.stall && (i+w+round)%3 == 1 && conn.StartStallTimer()
+							escaped := (i+w+round)%3 == 0 && conn.Escape()
+							if escaped {
 								escapes.Add(1)
 							}
 							if i == 1 {
 								time.Sleep(50 * time.Microsecond)
 							}
 							runtime.Gosched()
+							if armed {
+								conn.StopStallTimer()
+								conn.RecordQueryTime(10 * time.Microsecond)
+								hold = conn.hold.Load()
+								if hold == holdEscaped {
+									escapes.Add(1)
+									stalls.Add(1)
+								}
+								runtime.Gosched()
+							}
+							if !escaped && conn.hold.Load() != hold {
+								conn.Recycle()
+								return fmt.Errorf("worker %d: hold changed from %d to %d outside the borrower", tid, hold, conn.hold.Load())
+							}
 							if previousOwner := conn.Conn.owner.Swap(0); previousOwner != tid {
 								conn.Recycle()
 								return fmt.Errorf("owner race: %d with %d", previousOwner, tid)
@@ -389,6 +421,9 @@ func TestAdmissionStress(t *testing.T) {
 			assert.Positive(t, completed.Load())
 			assert.Positive(t, escapes.Load())
 			assert.Equal(t, escapes.Load(), pool.AdmissionEscapes())
+			if tt.stall {
+				assert.Positive(t, stalls.Load())
+			}
 			assert.Zero(t, pool.AdmissionStrandedWaitTime(), "waiters were stranded with a token and a connection free")
 			assert.Zero(t, pool.WaitersQueued())
 			assert.Zero(t, pool.InUse())

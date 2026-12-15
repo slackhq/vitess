@@ -51,6 +51,9 @@ const defaultKillTimeout = 5 * time.Second
 type Conn struct {
 	conn    *dbconnpool.DBConnection
 	setting *smartconnpool.Setting
+	// pooled is the Pooled that last borrowed this Conn from a Pool, whose
+	// stall timer the queries run on this Conn arm.
+	pooled *PooledConn
 
 	env     tabletenv.Env
 	dbaPool *dbconnpool.ConnectionPool
@@ -125,7 +128,7 @@ func (dbc *Conn) Exec(ctx context.Context, query string, maxrows int, wantfields
 	defer span.Finish()
 
 	for attempt := 1; attempt <= 2; attempt++ {
-		r, err := dbc.execOnce(ctx, query, maxrows, wantfields, false)
+		r, err := dbc.execOnce(ctx, query, maxrows, wantfields, false, true)
 		switch {
 		case err == nil:
 			// Success.
@@ -159,7 +162,10 @@ func (dbc *Conn) Exec(ctx context.Context, query string, maxrows int, wantfields
 	panic("unreachable")
 }
 
-func (dbc *Conn) execOnce(ctx context.Context, query string, maxrows int, wantfields bool, insideTxn bool) (*sqltypes.Result, error) {
+// execOnce runs query once. track arms the pool's stall timer for it and
+// samples its time into the pool's calm mean; settings queries run while the
+// pool is still handing the connection out, so they pass false.
+func (dbc *Conn) execOnce(ctx context.Context, query string, maxrows int, wantfields bool, insideTxn bool, track bool) (*sqltypes.Result, error) {
 	dbc.current.Store(&query)
 	defer dbc.current.Store(nil)
 
@@ -182,7 +188,11 @@ func (dbc *Conn) execOnce(ctx context.Context, query string, maxrows int, wantfi
 		defer wg.Done()
 		dbc.terminate(ctx, insideTxn, now)
 	})
+	armed := track && dbc.startStallTimer()
 	result, err := dbc.conn.ExecuteFetch(query, maxrows, wantfields)
+	if track {
+		dbc.queryDone(armed, now)
+	}
 	if !stop() {
 		// The context was cancelled and terminate has started. Wait for
 		// it to finish so that the kill statement completes and the dba
@@ -225,7 +235,25 @@ func (dbc *Conn) terminate(ctx context.Context, insideTxn bool, now time.Time) {
 
 // ExecOnce executes the specified query, but does not retry on connection errors.
 func (dbc *Conn) ExecOnce(ctx context.Context, query string, maxrows int, wantfields bool) (*sqltypes.Result, error) {
-	return dbc.execOnce(ctx, query, maxrows, wantfields, true /* Once means we are in a txn*/)
+	return dbc.execOnce(ctx, query, maxrows, wantfields, true /* Once means we are in a txn*/, true)
+}
+
+// startStallTimer arms the stall timer of the Pooled that borrowed dbc for a
+// query about to run, and reports whether it did.
+func (dbc *Conn) startStallTimer() bool {
+	return dbc.pooled != nil && dbc.pooled.StartStallTimer()
+}
+
+// queryDone stops the stall timer startStallTimer armed, then samples the
+// query's time into the pool's calm mean.
+func (dbc *Conn) queryDone(armed bool, start time.Time) {
+	if dbc.pooled == nil {
+		return
+	}
+	if armed {
+		dbc.pooled.StopStallTimer()
+	}
+	dbc.pooled.RecordQueryTime(time.Since(start))
 }
 
 // FetchNext returns the next result set.
@@ -316,7 +344,11 @@ func (dbc *Conn) streamOnce(
 		defer wg.Done()
 		dbc.terminate(ctx, insideTxn, now)
 	})
+	armed := dbc.startStallTimer()
 	err := dbc.conn.ExecuteStreamFetch(query, callback, alloc, streamBufferSize)
+	if armed {
+		dbc.pooled.StopStallTimer()
+	}
 	if !stop() {
 		wg.Wait()
 		return dbc.Err()
@@ -407,7 +439,7 @@ func (dbc *Conn) Close() {
 
 // ApplySetting implements the pools.Resource interface.
 func (dbc *Conn) ApplySetting(ctx context.Context, setting *smartconnpool.Setting) error {
-	if _, err := dbc.execOnce(ctx, setting.ApplyQuery(), 1, false, false); err != nil {
+	if _, err := dbc.execOnce(ctx, setting.ApplyQuery(), 1, false, false, false); err != nil {
 		return err
 	}
 	dbc.setting = setting
@@ -416,7 +448,7 @@ func (dbc *Conn) ApplySetting(ctx context.Context, setting *smartconnpool.Settin
 
 // ResetSetting implements the pools.Resource interface.
 func (dbc *Conn) ResetSetting(ctx context.Context) error {
-	if _, err := dbc.execOnce(ctx, dbc.setting.ResetQuery(), 1, false, false); err != nil {
+	if _, err := dbc.execOnce(ctx, dbc.setting.ResetQuery(), 1, false, false, false); err != nil {
 		return err
 	}
 	dbc.setting = nil
@@ -619,7 +651,7 @@ func (dbc *Conn) CurrentForLogging() string {
 }
 
 func (dbc *Conn) applySameSetting(ctx context.Context) error {
-	_, err := dbc.execOnce(ctx, dbc.setting.ApplyQuery(), 1, false, false)
+	_, err := dbc.execOnce(ctx, dbc.setting.ApplyQuery(), 1, false, false, false)
 	return err
 }
 
