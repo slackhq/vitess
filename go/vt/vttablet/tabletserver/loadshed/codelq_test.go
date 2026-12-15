@@ -90,7 +90,7 @@ func newTestQueue(cfg CoDelConfig, clock *testClock) (*testCoDelQueue, *testDrop
 
 func testEnqueue(q *testCoDelQueue, droppable bool) *testRequest {
 	req := newRequest(struct{}{}, droppable)
-	q.lockedEnqueue(req)
+	q.enqueue(req)
 	return req
 }
 
@@ -98,12 +98,12 @@ func TestCoDelQueue_Enqueue_Basic(t *testing.T) {
 	clock := newTestClock()
 	q, _ := newTestQueue(defaultTestConfig(), clock)
 
-	assert.Equal(t, 0, q.lockedLen())
+	assert.Equal(t, 0, q.len())
 
 	clock.now = 1000
 	req := testEnqueue(q, true)
 
-	assert.Equal(t, 1, q.lockedLen())
+	assert.Equal(t, 1, q.len())
 	assert.NotNil(t, req)
 	assert.Equal(t, int64(1000), req.codelqEnqueuedAtNs)
 	assert.NotNil(t, req.codelqElem)
@@ -128,7 +128,7 @@ func TestCoDelQueue_Enqueue_DroppableLen(t *testing.T) {
 
 	testEnqueue(q, false)
 	assert.Equal(t, 1, q.droppableLen)
-	assert.Equal(t, 2, q.lockedLen())
+	assert.Equal(t, 2, q.len())
 }
 
 func TestCoDelQueue_Enqueue_UndroppableNoSchedule(t *testing.T) {
@@ -141,11 +141,11 @@ func TestCoDelQueue_Enqueue_UndroppableNoSchedule(t *testing.T) {
 }
 
 func testDequeue(q *testCoDelQueue) *testRequest {
-	req := q.lockedPeek()
+	req := q.peek()
 	if req == nil {
 		return nil
 	}
-	q.lockedDequeue(req)
+	q.dequeue(req)
 	return req
 }
 
@@ -200,7 +200,7 @@ func TestCoDelQueue_FirstWaiting_Empty(t *testing.T) {
 	clock := newTestClock()
 	q, _ := newTestQueue(defaultTestConfig(), clock)
 
-	req := q.lockedPeek()
+	req := q.peek()
 	assert.Nil(t, req)
 }
 
@@ -211,9 +211,9 @@ func TestCoDelQueue_Peek_ReturnsHead(t *testing.T) {
 	r1 := testEnqueue(q, true)
 	testEnqueue(q, true)
 
-	peeked := q.lockedPeek()
+	peeked := q.peek()
 	assert.Same(t, r1, peeked)
-	assert.Equal(t, 2, q.lockedLen())
+	assert.Equal(t, 2, q.len())
 }
 
 func TestCoDelQueue_Dequeue_EvictsFromListImmediately(t *testing.T) {
@@ -223,10 +223,10 @@ func TestCoDelQueue_Dequeue_EvictsFromListImmediately(t *testing.T) {
 	r1 := testEnqueue(q, true)
 	require.NotNil(t, r1.codelqElem)
 
-	q.lockedDequeue(r1)
+	q.dequeue(r1)
 
 	assert.Nil(t, r1.codelqElem)
-	assert.Equal(t, 0, q.lockedLen())
+	assert.Equal(t, 0, q.len())
 }
 
 func TestCoDelQueue_FindDroppable_FIFO(t *testing.T) {
@@ -237,12 +237,12 @@ func TestCoDelQueue_FindDroppable_FIFO(t *testing.T) {
 	testEnqueue(q, true)
 	testEnqueue(q, true)
 
-	elem := q.lockedFindDroppable()
+	elem := q.findDroppable()
 	require.NotNil(t, elem)
 	dropped := elem.Value
-	q.lockedRemove(dropped)
+	q.remove(dropped)
 	assert.Same(t, first, dropped)
-	assert.Equal(t, 2, q.lockedLen())
+	assert.Equal(t, 2, q.len())
 }
 
 func TestCoDelQueue_DropSkipsUndroppable(t *testing.T) {
@@ -252,11 +252,11 @@ func TestCoDelQueue_DropSkipsUndroppable(t *testing.T) {
 	testEnqueue(q, false)
 	droppable := testEnqueue(q, true)
 
-	elem := q.lockedFindDroppable()
+	elem := q.findDroppable()
 	require.NotNil(t, elem)
 	assert.Same(t, droppable, elem.Value)
-	q.lockedRemove(droppable)
-	assert.Equal(t, 1, q.lockedLen())
+	q.remove(droppable)
+	assert.Equal(t, 1, q.len())
 }
 
 func TestCoDelQueue_DropAllUndroppable_ReturnsNil(t *testing.T) {
@@ -266,7 +266,7 @@ func TestCoDelQueue_DropAllUndroppable_ReturnsNil(t *testing.T) {
 	testEnqueue(q, false)
 	testEnqueue(q, false)
 
-	elem := q.lockedFindDroppable()
+	elem := q.findDroppable()
 	assert.Nil(t, elem)
 }
 
@@ -274,17 +274,17 @@ func TestCoDelQueue_IsHealthy(t *testing.T) {
 	clock := newTestClock()
 	q, _ := newTestQueue(defaultTestConfig(), clock)
 
-	assert.True(t, q.lockedIsHealthy())
+	assert.True(t, q.isHealthy())
 
 	q.dropping = true
-	assert.False(t, q.lockedIsHealthy())
+	assert.False(t, q.isHealthy())
 }
 
 func TestCoDelQueue_ControlLaw(t *testing.T) {
 	clock := newTestClock()
 	q, _ := newTestQueue(defaultTestConfig(), clock)
 
-	result := q.lockedControlLaw(1000)
+	result := q.controlLaw(1000)
 	assert.Equal(t, int64(1000+1e9), result)
 }
 
@@ -295,7 +295,7 @@ func TestCoDelQueue_CurrentInterval_Dropping(t *testing.T) {
 	q.dropping = true
 	q.count = 4
 
-	interval := q.lockedCurrentInterval()
+	interval := q.currentInterval()
 	assert.Equal(t, int64(250_000_000), interval)
 }
 
@@ -321,7 +321,7 @@ func TestCoDelQueue_InitialTargetOnlyAppliesAtCountOne(t *testing.T) {
 			q.dropping = true
 			clock.now = 100_000_000
 
-			q.lockedDequeue(r)
+			q.dequeue(r)
 
 			assert.Equal(t, tc.wantDropping, q.dropping)
 		})
@@ -335,13 +335,13 @@ func TestCoDelQueue_InitialIntervalOnlyAppliesAtCountOne(t *testing.T) {
 	cfg.InitialIntervalNs = func() int64 { return 4_000_000_000 }
 	q, _ := newTestQueue(cfg, clock)
 
-	assert.Equal(t, int64(4_000_000_000), q.lockedCurrentInterval())
+	assert.Equal(t, int64(4_000_000_000), q.currentInterval())
 
 	q.count = 2
-	assert.Equal(t, int64(500_000_000), q.lockedCurrentInterval())
+	assert.Equal(t, int64(500_000_000), q.currentInterval())
 
 	q.count = 1
-	assert.Equal(t, int64(4_000_000_000), q.lockedCurrentInterval())
+	assert.Equal(t, int64(4_000_000_000), q.currentInterval())
 }
 
 func TestCoDelQueue_FirstDropSwitchesToNormalInterval(t *testing.T) {
@@ -358,10 +358,10 @@ func TestCoDelQueue_FirstDropSwitchesToNormalInterval(t *testing.T) {
 
 	clock.now = q.dropNextNs
 	rec.reset()
-	q.lockedRunTimer(func() bool {
-		elem := q.lockedFindDroppable()
+	q.runTimer(func() bool {
+		elem := q.findDroppable()
 		require.NotNil(t, elem)
-		q.lockedRemove(elem.Value)
+		q.remove(elem.Value)
 		return true
 	})
 
@@ -382,28 +382,28 @@ func TestCoDelQueue_InitialConfigRestoredAfterEasingToOne(t *testing.T) {
 
 	testEnqueue(q, true)
 	remaining := testEnqueue(q, true)
-	assert.Equal(t, int64(100), q.lockedTargetNs())
+	assert.Equal(t, int64(100), q.targetNs())
 	assert.Equal(t, int64(1_000), q.dropNextNs)
 
 	clock.now = q.dropNextNs
 	rec.reset()
-	q.lockedRunTimer(func() bool {
-		elem := q.lockedFindDroppable()
+	q.runTimer(func() bool {
+		elem := q.findDroppable()
 		require.NotNil(t, elem)
-		q.lockedRemove(elem.Value)
+		q.remove(elem.Value)
 		return true
 	})
 	assert.Equal(t, 2, q.count)
-	assert.Equal(t, int64(10), q.lockedTargetNs())
+	assert.Equal(t, int64(10), q.targetNs())
 	assert.Equal(t, int64(1_050), q.dropNextNs)
 
-	q.lockedDequeue(remaining)
+	q.dequeue(remaining)
 	clock.now = q.dropNextNs
 	rec.reset()
-	q.lockedRunTimer(func() bool { return false })
+	q.runTimer(func() bool { return false })
 	assert.Equal(t, 1, q.count)
-	assert.Equal(t, int64(100), q.lockedTargetNs())
-	assert.Equal(t, int64(1_000), q.lockedCurrentInterval())
+	assert.Equal(t, int64(100), q.targetNs())
+	assert.Equal(t, int64(1_000), q.currentInterval())
 	assert.False(t, rec.scheduled)
 
 	clock.now = 2_000
@@ -418,8 +418,8 @@ func TestCoDelQueue_InitialConfigFallsBackToNormal(t *testing.T) {
 	cfg.InitialIntervalNs = func() int64 { return 0 }
 	q, _ := newTestQueue(cfg, clock)
 
-	assert.Equal(t, cfg.TargetNs(), q.lockedTargetNs())
-	assert.Equal(t, cfg.IntervalNs(), q.lockedCurrentInterval())
+	assert.Equal(t, cfg.TargetNs(), q.targetNs())
+	assert.Equal(t, cfg.IntervalNs(), q.currentInterval())
 }
 
 func TestCoDelQueue_RunScheduledDrop_EntersDropping(t *testing.T) {
@@ -440,16 +440,16 @@ func TestCoDelQueue_RunScheduledDrop_EntersDropping(t *testing.T) {
 	clock.advance(1)
 
 	dropFn := func() bool {
-		elem := q.lockedFindDroppable()
+		elem := q.findDroppable()
 		if elem == nil {
 			return false
 		}
-		q.lockedRemove(elem.Value)
+		q.remove(elem.Value)
 		return true
 	}
 	rec.reset()
-	q.lockedRunTimer(dropFn)
-	assert.True(t, q.lockedLen() == 1)
+	q.runTimer(dropFn)
+	assert.True(t, q.len() == 1)
 	assert.True(t, rec.scheduled, "should reschedule via callback")
 }
 
@@ -462,16 +462,16 @@ func TestCoDelQueue_RunScheduledDrop_NothingDroppable(t *testing.T) {
 
 	rec.reset()
 	dropFn := func() bool {
-		elem := q.lockedFindDroppable()
+		elem := q.findDroppable()
 		if elem == nil {
 			return false
 		}
-		q.lockedRemove(elem.Value)
+		q.remove(elem.Value)
 		return true
 	}
-	q.lockedRunTimer(dropFn)
+	q.runTimer(dropFn)
 	assert.False(t, rec.scheduled)
-	assert.Equal(t, 1, q.lockedLen())
+	assert.Equal(t, 1, q.len())
 }
 
 func TestCoDelQueue_Remove_RemovesRequest(t *testing.T) {
@@ -481,9 +481,9 @@ func TestCoDelQueue_Remove_RemovesRequest(t *testing.T) {
 	r1 := testEnqueue(q, true)
 	testEnqueue(q, true)
 
-	q.lockedRemove(r1)
+	q.remove(r1)
 
-	assert.Equal(t, 1, q.lockedLen())
+	assert.Equal(t, 1, q.len())
 	assert.Equal(t, 1, q.droppableLen)
 }
 
@@ -493,10 +493,10 @@ func TestCoDelQueue_Remove_AlreadyDone(t *testing.T) {
 
 	r1 := testEnqueue(q, true)
 
-	q.lockedDequeue(r1)
+	q.dequeue(r1)
 
-	q.lockedRemove(r1)
-	assert.Equal(t, 0, q.lockedLen())
+	q.remove(r1)
+	assert.Equal(t, 0, q.len())
 }
 
 func TestCoDelQueue_Dequeue(t *testing.T) {
@@ -506,7 +506,7 @@ func TestCoDelQueue_Dequeue(t *testing.T) {
 	r1 := testEnqueue(q, true)
 	assert.Equal(t, 1, q.droppableLen)
 
-	q.lockedDequeue(r1)
+	q.dequeue(r1)
 	assert.Equal(t, 0, q.droppableLen)
 }
 
@@ -517,7 +517,7 @@ func TestCoDelQueue_Dequeue_AlreadyNotDroppable(t *testing.T) {
 	r1 := testEnqueue(q, false)
 	assert.Equal(t, 0, q.droppableLen)
 
-	q.lockedDequeue(r1)
+	q.dequeue(r1)
 	assert.Equal(t, 0, q.droppableLen)
 }
 
@@ -568,7 +568,7 @@ func TestCoDelQueue_Dequeue_TransitionsToEasing(t *testing.T) {
 	q.count = 4
 	q.dropNextNs = clock.now + cfg.IntervalNs()
 
-	q.lockedDequeue(r1)
+	q.dequeue(r1)
 
 	assert.False(t, q.dropping, "should exit dropping state")
 	assert.Equal(t, 4, q.count, "count preserved for easing — timer will halve it when it fires")
@@ -585,7 +585,7 @@ func TestCoDelQueue_Sojourn_FastDequeueClearsDropping(t *testing.T) {
 	q.dropping = true
 
 	clock.now = 10 * 1_000_000
-	q.lockedDequeue(r)
+	q.dequeue(r)
 	assert.False(t, q.dropping, "fast queue-wait clears dropping at dequeue")
 }
 
@@ -600,7 +600,7 @@ func TestCoDelQueue_Sojourn_SlowDequeueKeepsDropping(t *testing.T) {
 	q.dropping = true
 
 	clock.now = 100 * 1_000_000
-	q.lockedDequeue(r)
+	q.dequeue(r)
 	assert.True(t, q.dropping, "slow queue-wait keeps dropping")
 }
 
@@ -616,7 +616,7 @@ func TestCoDelQueue_Easing_TimerDecaysCount(t *testing.T) {
 	dropFn := func() bool { return false }
 
 	rec.scheduled = false
-	q.lockedRunTimer(dropFn)
+	q.runTimer(dropFn)
 
 	assert.False(t, q.dropping, "empty droppable queue: nothing to drop, stays healthy while easing")
 	assert.Equal(t, 97, q.count, "count should decay by floor(log2(100)/2) = 3")
@@ -633,7 +633,7 @@ func TestCoDelQueue_Easing_LogBase(t *testing.T) {
 		q.dropping = false
 		q.count = count
 		q.dropNextNs = clock.now
-		q.lockedRunTimer(func() bool { return false })
+		q.runTimer(func() bool { return false })
 		return q.count
 	}
 
@@ -653,7 +653,7 @@ func TestCoDelQueue_Easing_DefaultBase(t *testing.T) {
 	q.count = 100
 	q.dropNextNs = clock.now
 
-	q.lockedRunTimer(func() bool { return false })
+	q.runTimer(func() bool { return false })
 
 	assert.Equal(t, 99, q.count, "default base 3: floor(log3(100)/3) = floor(1.40) = 1")
 }
@@ -670,7 +670,7 @@ func TestCoDelQueue_Easing_FloorsAtOne(t *testing.T) {
 	q.dropNextNs = clock.now
 
 	rec.scheduled = false
-	q.lockedRunTimer(func() bool { return false })
+	q.runTimer(func() bool { return false })
 
 	assert.Equal(t, 1, q.count, "count should reach the floor of 1")
 	assert.False(t, rec.scheduled, "timer should NOT re-arm once count reaches 1")
@@ -688,7 +688,7 @@ func TestCoDelQueue_Easing_TimerStopsAtCountOne(t *testing.T) {
 	dropFn := func() bool { return false }
 
 	rec.scheduled = false
-	q.lockedRunTimer(dropFn)
+	q.runTimer(dropFn)
 
 	assert.Equal(t, 1, q.count, "count should decay from 2 to 1")
 	assert.False(t, rec.scheduled, "timer should NOT re-arm once count reaches 1")
@@ -706,7 +706,7 @@ func TestCoDelQueue_Easing_TimerDelayShrinkWithCount(t *testing.T) {
 	q.dropNextNs = clock.now
 
 	dropFn := func() bool { return false }
-	q.lockedRunTimer(dropFn)
+	q.runTimer(dropFn)
 
 	assert.Equal(t, 7, q.count, "count should decay by floor(log2(8)/2) = 1")
 	assert.Less(t, rec.delayNs, int64(1_000_000_000), "easing delay should be less than full interval")
@@ -729,16 +729,16 @@ func TestCoDelQueue_Easing_DroppableLen_ReentersDroppingWithCurrentCount(t *test
 	q.dropNextNs = clock.now
 
 	dropFn := func() bool {
-		elem := q.lockedFindDroppable()
+		elem := q.findDroppable()
 		if elem == nil {
 			return false
 		}
-		q.lockedRemove(elem.Value)
+		q.remove(elem.Value)
 		return true
 	}
 
 	rec.reset()
-	q.lockedRunTimer(dropFn)
+	q.runTimer(dropFn)
 
 	assert.True(t, q.dropping, "should re-enter dropping")
 	assert.GreaterOrEqual(t, q.count, 5, "count should be close to easing start (decremented by one step)")
@@ -756,7 +756,7 @@ func TestCoDelQueue_Easing_DequeueDoesNotResetCount(t *testing.T) {
 
 	clock.now = 0
 	req := testEnqueue(q, true)
-	q.lockedDequeue(req)
+	q.dequeue(req)
 
 	assert.False(t, q.dropping, "should exit dropping")
 	assert.Equal(t, 10, q.count, "count should NOT be reset on transition to healthy")
@@ -776,7 +776,7 @@ func TestCoDelQueue_Easing_DroppingToHealthy_TimerStillFires(t *testing.T) {
 
 	dropFn := func() bool { return false }
 	rec.scheduled = false
-	q.lockedRunTimer(dropFn)
+	q.runTimer(dropFn)
 
 	assert.False(t, q.dropping, "empty droppable queue: nothing to drop, eases toward healthy")
 	assert.Equal(t, 14, q.count, "should decay count by floor(log2(16)/2) = 2")
@@ -801,7 +801,7 @@ func TestCoDelQueue_Easing_FullSequence(t *testing.T) {
 	for i := 0; i < 100; i++ {
 		rec.reset()
 		clock.advance(rec.delayNs)
-		q.lockedRunTimer(dropFn)
+		q.runTimer(dropFn)
 
 		assert.Less(t, q.count, prev, "iteration %d: count should strictly decrease", i)
 		prev = q.count
@@ -843,20 +843,20 @@ func TestCoDelQueue_SlowMoving_Drops(t *testing.T) {
 	q.dropNextNs = clock.now
 
 	dropFn := func() bool {
-		elem := q.lockedFindDroppable()
+		elem := q.findDroppable()
 		if elem == nil {
 			return false
 		}
-		q.lockedRemove(elem.Value)
+		q.remove(elem.Value)
 		return true
 	}
-	q.lockedRunTimer(dropFn)
+	q.runTimer(dropFn)
 	assert.True(t, q.dropping, "should remain in dropping state with backlog")
 
 	clock.advance(200_000_000)
-	q.lockedRunTimer(dropFn)
+	q.runTimer(dropFn)
 
-	dropped := enqueued - q.lockedLen()
+	dropped := enqueued - q.len()
 	assert.Greater(t, dropped, 0, "slow-moving queue should drop some requests")
 }
 
@@ -879,7 +879,7 @@ func TestSnakeQueue_DequeueRemovesRequest(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "value", dequeued)
 	require.Empty(t, dropped)
-	require.Equal(t, 0, s.q.lockedLen())
+	require.Equal(t, 0, s.q.len())
 }
 
 func TestSnakeQueue_CancelRemovesRequest(t *testing.T) {
@@ -889,7 +889,7 @@ func TestSnakeQueue_CancelRemovesRequest(t *testing.T) {
 
 	cancelled := s.Cancel(req)
 	require.True(t, cancelled)
-	require.Equal(t, 0, s.q.lockedLen())
+	require.Equal(t, 0, s.q.len())
 	cancelled = s.Cancel(req)
 	require.False(t, cancelled)
 }
