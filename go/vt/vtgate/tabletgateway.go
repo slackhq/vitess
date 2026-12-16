@@ -31,6 +31,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"vitess.io/vitess/go/mysql/collations"
+	"vitess.io/vitess/go/stats"
 	"vitess.io/vitess/go/vt/discovery"
 	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/logutil"
@@ -64,6 +65,8 @@ var (
 	balancerKeyspaces   []string
 
 	logCollations = logutil.NewThrottledLogger("CollationInconsistent", 1*time.Minute)
+
+	snakeReadShedRetries = stats.NewCounter("SnakeReadShedRetries", "Tablet RPCs retried after a Snake read shed")
 )
 
 func init() {
@@ -411,14 +414,14 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 			continue
 		}
 
-		if retryingSnakeShed {
-			resultsSent, _ := ctx.Value(streamResultsSentKey{}).(*atomic.Bool)
-			if ctx.Err() != nil || (resultsSent != nil && resultsSent.Load()) {
-				break
-			}
+		if retryingSnakeShed && ctx.Err() != nil {
+			break
 		}
 		gw.updateDefaultConnCollation(tabletLastUsed)
 
+		if retryingSnakeShed {
+			snakeReadShedRetries.Add(1)
+		}
 		startTime := time.Now()
 		var canRetry bool
 		canRetry, err = inner(ctx, target, th.Conn)

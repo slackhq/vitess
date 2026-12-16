@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	econtext "vitess.io/vitess/go/vt/vtgate/executorcontext"
@@ -113,9 +112,9 @@ func TestTabletGatewaySnakeReadShed(t *testing.T) {
 		firstErr, alternateErr, wantErr error
 		wantRetries                     int
 		noAlternate, noBudget           bool
-		primary, canceled, warming      bool
+		primary, rdonly                 bool
+		canceled, warming               bool
 		stream, partial, reserved       bool
-		otherShardSentResults           bool
 	}{
 		{name: "another replica", firstErr: shed, wantRetries: 1},
 		{name: "early stream shed", firstErr: shed, stream: true, wantRetries: 1},
@@ -125,9 +124,9 @@ func TestTabletGatewaySnakeReadShed(t *testing.T) {
 		{name: "alternate query error", firstErr: shed, alternateErr: unavailable, wantRetries: 1, wantErr: unavailable},
 		{name: "generic resource exhausted", firstErr: generic, wantErr: generic},
 		{name: "primary", firstErr: shed, primary: true, wantErr: shed},
+		{name: "rdonly", firstErr: shed, rdonly: true, wantErr: shed},
 		{name: "canceled", firstErr: shed, canceled: true, wantErr: shed},
 		{name: "partial stream", firstErr: shed, stream: true, partial: true, wantErr: shed},
-		{name: "other shard sent stream results", firstErr: shed, stream: true, otherShardSentResults: true, wantErr: shed},
 		{name: "replica warming", firstErr: shed, warming: true, wantErr: shed},
 		{name: "reserved", firstErr: shed, reserved: true, wantErr: shed},
 		{name: "reserved stream", firstErr: shed, stream: true, reserved: true, wantErr: shed},
@@ -135,11 +134,7 @@ func TestTabletGatewaySnakeReadShed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(utils.LeakCheckContext(t))
 			defer cancel()
-			if tc.otherShardSentResults {
-				var resultsSent atomic.Bool
-				resultsSent.Store(true)
-				ctx = context.WithValue(ctx, streamResultsSentKey{}, &resultsSent)
-			}
+			retriesBefore := snakeReadShedRetries.Get()
 			if tc.warming {
 				ctx = context.WithValue(ctx, engine.ReplicaWarmingRead, true)
 			}
@@ -154,6 +149,8 @@ func TestTabletGatewaySnakeReadShed(t *testing.T) {
 			otherType := topodatapb.TabletType_PRIMARY
 			if tc.primary {
 				tabletType, otherType = otherType, tabletType
+			} else if tc.rdonly {
+				tabletType = topodatapb.TabletType_RDONLY
 			}
 			add := func(cell, host string, typ topodatapb.TabletType, c *snakeShedConn) *topodatapb.TabletAlias {
 				var alias *topodatapb.TabletAlias
@@ -204,6 +201,7 @@ func TestTabletGatewaySnakeReadShed(t *testing.T) {
 			assert.Equal(t, 1, first.calls)
 			assert.Equal(t, 0, other.calls)
 			assert.Equal(t, tc.wantRetries, alternate.calls)
+			assert.EqualValues(t, tc.wantRetries, snakeReadShedRetries.Get()-retriesBefore)
 		})
 	}
 }

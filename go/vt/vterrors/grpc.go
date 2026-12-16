@@ -64,9 +64,8 @@ func MarkSnakeReadShed(err error) error {
 
 // IsSnakeReadShed reports whether an error is a marked Snake read rejection.
 func IsSnakeReadShed(err error) bool {
-	for cause := err; cause != nil; cause = Cause(cause) {
-		var shed *snakeReadShedError
-		if errors.As(cause, &shed) {
+	for ; err != nil; err = Cause(err) {
+		if _, ok := errors.AsType[*snakeReadShedError](err); ok {
 			return true
 		}
 	}
@@ -80,8 +79,8 @@ func ToGRPC(err error) error {
 	}
 	s := status.New(codes.Code(Code(err)), truncateError(err))
 	if s.Code() == codes.ResourceExhausted && IsSnakeReadShed(err) {
-		if marked, detailErr := s.WithDetails(&errdetails.ErrorInfo{Domain: snakeReadShedDomain, Reason: snakeReadShedReason}); detailErr == nil {
-			return marked.Err()
+		if marked, err := s.WithDetails(&errdetails.ErrorInfo{Domain: snakeReadShedDomain, Reason: snakeReadShedReason}); err == nil {
+			s = marked
 		}
 	}
 	return s.Err()
@@ -92,20 +91,18 @@ func ToGRPC(err error) error {
 // are. For example, io.EOF since our code base checks for this error to find
 // out that a stream has finished.
 func FromGRPC(err error) error {
-	if err == nil {
-		return nil
-	}
-	if err == io.EOF {
-		// Do not wrap io.EOF because we compare against it for finished streams.
+	if err == nil || err == io.EOF {
 		return err
 	}
 	s := status.Convert(err)
 	converted := New(vtrpcpb.Code(s.Code()), err.Error())
-	if s.Code() == codes.ResourceExhausted {
-		for _, detail := range s.Details() {
-			if info, ok := detail.(*errdetails.ErrorInfo); ok && info.Domain == snakeReadShedDomain && info.Reason == snakeReadShedReason {
-				return MarkSnakeReadShed(converted)
-			}
+	if s.Code() != codes.ResourceExhausted {
+		return converted
+	}
+	for _, detail := range s.Details() {
+		info, _ := detail.(*errdetails.ErrorInfo)
+		if info.GetDomain() == snakeReadShedDomain && info.GetReason() == snakeReadShedReason {
+			return MarkSnakeReadShed(converted)
 		}
 	}
 	return converted
