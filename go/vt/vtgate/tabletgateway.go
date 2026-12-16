@@ -42,7 +42,6 @@ import (
 	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vtgate/balancer"
 	"vitess.io/vitess/go/vt/vtgate/buffer"
-	"vitess.io/vitess/go/vt/vtgate/engine"
 	"vitess.io/vitess/go/vt/vttablet/queryservice"
 
 	querypb "vitess.io/vitess/go/vt/proto/query"
@@ -430,7 +429,7 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 			break
 		}
 		isSnakeShed := vterrors.IsSnakeReadShed(err)
-		if (retryingSnakeShed && !isSnakeShed) || (isSnakeShed && ctx.Value(engine.ReplicaWarmingRead) == true) {
+		if retryingSnakeShed && !isSnakeShed {
 			break
 		}
 		retryingSnakeShed = isSnakeShed

@@ -41,7 +41,6 @@ import (
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/vterrors"
-	"vitess.io/vitess/go/vt/vtgate/engine"
 	"vitess.io/vitess/go/vt/vttablet/sandboxconn"
 	"vitess.io/vitess/go/vt/vttablet/tabletconn"
 )
@@ -113,7 +112,7 @@ func TestTabletGatewaySnakeReadShed(t *testing.T) {
 		wantRetries                     int
 		noAlternate, noBudget           bool
 		primary, rdonly                 bool
-		canceled, warming               bool
+		canceled                        bool
 		stream, partial, reserved       bool
 	}{
 		{name: "another replica", firstErr: shed, wantRetries: 1},
@@ -127,7 +126,6 @@ func TestTabletGatewaySnakeReadShed(t *testing.T) {
 		{name: "rdonly", firstErr: shed, rdonly: true, wantErr: shed},
 		{name: "canceled", firstErr: shed, canceled: true, wantErr: shed},
 		{name: "partial stream", firstErr: shed, stream: true, partial: true, wantErr: shed},
-		{name: "replica warming", firstErr: shed, warming: true, wantErr: shed},
 		{name: "reserved", firstErr: shed, reserved: true, wantErr: shed},
 		{name: "reserved stream", firstErr: shed, stream: true, reserved: true, wantErr: shed},
 	} {
@@ -135,9 +133,6 @@ func TestTabletGatewaySnakeReadShed(t *testing.T) {
 			ctx, cancel := context.WithCancel(utils.LeakCheckContext(t))
 			defer cancel()
 			retriesBefore := snakeReadShedRetries.Get()
-			if tc.warming {
-				ctx = context.WithValue(ctx, engine.ReplicaWarmingRead, true)
-			}
 			hc := discovery.NewFakeHealthCheck(nil)
 			tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "local")
 			defer tg.Close(ctx)
