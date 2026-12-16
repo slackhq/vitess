@@ -65,13 +65,13 @@ func TestCoDelEnqueueAfterLongIdleIsConstantWork(t *testing.T) {
 
 		r0 := testEnqueue(q, true)
 		clock.now = 40 * ms
-		q.lockedDequeue(r0)
+		q.dequeue(r0)
 		clock.now = 60 * ms
 		r1 := testEnqueue(q, true) // re-seeds dropNextNs to 160ms
 		clock.now = 70 * ms
-		q.lockedDequeue(r1)
+		q.dequeue(r1)
 		clock.now = 100 * ms
-		q.lockedRunTimer(func() bool { return false }) // early fire, droppable queue empty
+		q.runTimer(func() bool { return false }) // early fire, droppable queue empty
 		require.Equal(t, 160*ms, q.dropNextNs, "setup: the early fire leaves the re-seeded deadline")
 		require.Equal(t, 1, q.count)
 
