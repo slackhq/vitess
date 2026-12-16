@@ -60,12 +60,18 @@ func PublishStats[T any](exporter statsExporter, prefix string, s *Snake[T]) {
 	exporter.NewCounterFunc(prefix+"ShedCount", "Cumulative requests shed by the Snake load shedder", func() int64 {
 		return s.ShedCount()
 	})
+	exporter.NewCounterFunc(prefix+"MemoryPressureDropCount", "Cumulative queued waiters dropped by Snake due to memory pressure", func() int64 {
+		return s.memoryPressureDropCount.Load()
+	})
+	exporter.NewCounterFunc(prefix+"MemoryPressureRejectCount", "Cumulative incoming waiters rejected by Snake under memory pressure because no eligible queued waiter could be dropped", func() int64 {
+		return s.memoryPressureRejectCount.Load()
+	})
 	s.shedByPriority = exporter.NewCountersWithMultiLabels(prefix+"ShedByPriority", "Cumulative requests shed by the Snake load shedder, labeled by query priority (\"0\" undroppable, \"1\" most important .. \"100\" least); sum equals ShedCount", []string{"priority"})
 	s.acquireByPriority = exporter.NewCountersWithMultiLabels(prefix+"AcquireByPriority", "Cumulative Acquire attempts (offered load) labeled by query priority (\"0\" undroppable, \"1\" most important .. \"100\" least); ShedByPriority/AcquireByPriority is the per-priority shed rate", []string{"priority"})
 	exporter.NewCounterFunc(prefix+"DroppingNanosTotal", "Cumulative nanoseconds Snake CoDel spent in the dropping state; rate() yields the fraction of time shedding", func() int64 {
 		return s.DroppingNanos()
 	})
-	exporter.NewCounterFunc(prefix+"InitialTargetShadow20xCensoredCount", "Cumulative fixed-20x initial-target shadow bursts censored because shadow mode ended before an outcome was known", func() int64 {
+	exporter.NewCounterFunc(prefix+"InitialTargetShadow20xCensoredCount", "Cumulative fixed-20x initial-target shadow bursts censored because shadow mode ended or memory-pressure admission changed the workload before an outcome was known", func() int64 {
 		return s.initialTargetShadowCensored.Load()
 	})
 	s.sojourn = exporter.NewHistogram(prefix+"SojournNs", "Distribution of Snake queue wait before dequeue, in nanoseconds", loadshedBucketCutoffs)

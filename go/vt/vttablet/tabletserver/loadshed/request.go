@@ -24,6 +24,7 @@ import (
 type (
 	Request[T any] struct {
 		priority           int
+		codelqProtected    bool
 		codelqEnqueuedAtNs int64
 		codelqElem         *list.Element[*Request[T]]
 		value              T
@@ -54,5 +55,5 @@ func newRequest[T any](value T, priority int) *Request[T] {
 }
 
 func (r *Request[T]) isDroppable() bool {
-	return r.priority != PriorityUndroppable
+	return r.priority != PriorityUndroppable && !r.codelqProtected
 }

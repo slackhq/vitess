@@ -323,10 +323,81 @@ func TestInitialTargetShadow_DeadlineTimerCompletesWithoutTraffic(t *testing.T) 
 	require.True(t, s.shadowTimerArmed)
 
 	now.Store(initialTargetShadowMaxIntervalNs)
-	s.LockedShadowTimerFired()
+	s.LockedShadowTimerFired(s.shadowTimerGeneration)
 
 	assert.Equal(t, int64(1), histogram.Count())
 	assert.Equal(t, int64(1), histogram.Counts()["inf"])
+}
+
+func TestInitialTargetShadow_MemoryPressureCensorsBurst(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		priority int
+		replace  bool
+	}{
+		{name: "priority zero replaces", priority: PriorityUndroppable, replace: true},
+		{name: "same priority replaces", priority: 1, replace: true},
+		{name: "lower priority rejected", priority: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var now atomic.Int64
+			cfg := defaultSnakeConfig()
+			cfg.Mode = func() Mode { return ModeShadow }
+			s := NewSnake[int](cfg)
+			s.clockFunc = now.Load
+			s.q.nowNs = now.Load
+
+			exp := newFakeExporter()
+			PublishStats(exp, "SnakeOltpRead", s)
+			histogram := exp.histograms["SnakeOltpReadInitialTargetShadow20xMs"]
+			censored := exp.counters["SnakeOltpReadInitialTargetShadow20xCensoredCount"]
+
+			s.Enqueue(0, 1)
+			now.Store(int64(50 * time.Millisecond))
+			_, replaced := s.DropForMemoryPressure(tc.priority)
+			require.Equal(t, tc.replace, replaced)
+			if replaced {
+				s.Enqueue(1, tc.priority)
+			}
+			assert.False(t, s.shadowTimerArmed)
+			assert.Zero(t, histogram.Count())
+			assert.EqualValues(t, 1, censored())
+
+			s.Dequeue()
+			assert.Zero(t, histogram.Count())
+			assert.EqualValues(t, 1, censored())
+
+			s.Enqueue(2, 1)
+			now.Add(int64(time.Millisecond))
+			s.Dequeue()
+			assert.EqualValues(t, 1, histogram.Counts()["5"])
+		})
+	}
+}
+
+func TestInitialTargetShadow_MemoryReplacementCannotStartBurst(t *testing.T) {
+	var now atomic.Int64
+	cfg := defaultSnakeConfig()
+	cfg.Mode = func() Mode { return ModeShadow }
+	s := NewSnake[string](cfg)
+	s.clockFunc = now.Load
+	s.q.nowNs = now.Load
+
+	s.EnqueueExisting("migrated", 70)
+	require.False(t, s.initialTargetShadow.active)
+	victim, ok := s.DropForMemoryPressure(1)
+	require.True(t, ok)
+	require.Equal(t, "migrated", victim)
+	s.Enqueue("replacement", 1)
+	assert.False(t, s.shadowTimerArmed)
+	assert.True(t, s.initialTargetShadow.waitingForDrain)
+	s.Dequeue()
+	assert.Zero(t, s.initialTargetShadowRequired.Count())
+
+	s.Enqueue("next burst", 1)
+	now.Add(int64(time.Millisecond))
+	s.Dequeue()
+	assert.EqualValues(t, 1, s.initialTargetShadowRequired.Counts()["5"])
 }
 
 func TestInitialTargetShadow_FinalCancellationCountsAsDrain(t *testing.T) {

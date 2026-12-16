@@ -78,7 +78,13 @@ func TestPublishStatsRegistersIsolatedMetrics(t *testing.T) {
 	exporter := newFakeExporter()
 	for _, prefix := range []string{"SnakeOltpRead", "SnakeDml"} {
 		PublishStats(exporter, prefix, NewSnake[string](defaultSnakeConfig()))
-		for _, suffix := range []string{"ShedCount", "DroppingNanosTotal", "InitialTargetShadow20xCensoredCount"} {
+		for _, suffix := range []string{
+			"ShedCount",
+			"MemoryPressureDropCount",
+			"MemoryPressureRejectCount",
+			"DroppingNanosTotal",
+			"InitialTargetShadow20xCensoredCount",
+		} {
 			assert.Contains(t, exporter.counters, prefix+suffix)
 		}
 		for _, suffix := range []string{
@@ -93,7 +99,7 @@ func TestPublishStatsRegistersIsolatedMetrics(t *testing.T) {
 			assert.Contains(t, exporter.histograms, prefix+suffix)
 		}
 	}
-	assert.Len(t, exporter.counters, 6)
+	assert.Len(t, exporter.counters, 10)
 	assert.Len(t, exporter.histograms, 14)
 }
 
@@ -114,6 +120,42 @@ func TestPublishStatsShedCountTracksDropsNotCancellation(t *testing.T) {
 
 	require.NotEmpty(t, dropped)
 	assert.Equal(t, int64(len(dropped)), shedCount())
+	assert.Zero(t, exporter.counters["SnakeTestMemoryPressureDropCount"]())
+	assert.Zero(t, exporter.counters["SnakeTestMemoryPressureRejectCount"]())
+}
+
+func TestPublishStatsTracksMemoryPressureOutcomes(t *testing.T) {
+	snake, _, exporter := newStatsTestSnake()
+	dropCount := exporter.counters["SnakeTestMemoryPressureDropCount"]
+	rejectCount := exporter.counters["SnakeTestMemoryPressureRejectCount"]
+	require.NotNil(t, dropCount)
+	require.NotNil(t, rejectCount)
+	assert.Zero(t, dropCount())
+	assert.Zero(t, rejectCount())
+
+	snake.cfg.DefaultPriority = 75
+	acquireByPriority := exporter.multiCounters["SnakeTestAcquireByPriority"]
+	snake.Enqueue("queued", 50)
+	for _, priority := range []int{100, -1} {
+		_, ok := snake.DropForMemoryPressure(priority)
+		require.False(t, ok)
+	}
+	assert.Zero(t, dropCount())
+	assert.EqualValues(t, 2, rejectCount())
+	assert.Equal(t, map[string]int64{"50": 1, "75": 1, "100": 1}, acquireByPriority.Counts())
+
+	victim, ok := snake.DropForMemoryPressure(1)
+	require.True(t, ok)
+	assert.Equal(t, "queued", victim)
+	assert.EqualValues(t, 1, dropCount())
+	assert.EqualValues(t, 2, rejectCount())
+
+	snake.Enqueue("replacement", 1)
+	snake.Enqueue("default priority", -1)
+	snake.EnqueueExisting("migrated", -1)
+	assert.Zero(t, exporter.counters["SnakeTestShedCount"]())
+	assert.Empty(t, exporter.multiCounters["SnakeTestShedByPriority"].Counts())
+	assert.Equal(t, map[string]int64{"1": 1, "50": 1, "75": 2, "100": 1}, acquireByPriority.Counts())
 }
 
 func TestPublishStatsRecordsQueueObservations(t *testing.T) {

@@ -69,6 +69,58 @@ func TestSnakeEnqueueExistingDoesNotCountAcquire(t *testing.T) {
 	assert.Equal(t, map[string]int64{"1": 1}, exporter.multiCounters["SnakeTestAcquireByPriority"].Counts())
 }
 
+func TestSnakeMemoryPressurePrefersOlderMigratedWaiterAtSamePriority(t *testing.T) {
+	snake := NewSnake[string](defaultSnakeConfig())
+	snake.EnqueueExisting("migrated zero", PriorityUndroppable)
+	snake.EnqueueExisting("migrated low", 70)
+	regular, _ := snake.Enqueue("new low", 70)
+
+	require.Same(t, regular, snake.q.droppable.max(), "CoDel must not select migrated waiters")
+	require.Equal(t, 1, snake.q.droppableLen)
+	victim, ok := snake.DropForMemoryPressure(70)
+	require.True(t, ok)
+	assert.Equal(t, "migrated low", victim)
+	snake.Enqueue("replacement", 70)
+
+	victim, ok = snake.DropForMemoryPressure(70)
+	require.True(t, ok)
+	assert.Equal(t, "new low", victim)
+	snake.Enqueue("second replacement", 70)
+}
+
+func TestSnakeStaleShadowTimerCannotConsumeLaterArm(t *testing.T) {
+	cfg := defaultSnakeConfig()
+	cfg.Mode = func() Mode { return ModeShadow }
+	s := NewSnake[string](cfg)
+	var now int64
+	s.clockFunc = func() int64 { return now }
+	s.q.nowNs = s.clockFunc
+
+	first, _ := s.Enqueue("first burst", 1)
+	require.True(t, s.shadowTimerArmed)
+	firstGeneration := s.shadowTimerGeneration
+	now++
+	_, evicted := s.DropForMemoryPressure(2)
+	require.False(t, evicted)
+	require.False(t, s.shadowTimerArmed)
+	require.True(t, s.Cancel(first))
+	s.Enqueue("second burst", 1)
+	require.True(t, s.shadowTimerArmed)
+	secondGeneration := s.shadowTimerGeneration
+
+	now = initialTargetShadowMaxIntervalNs
+	s.LockedShadowTimerFired(firstGeneration)
+	require.True(t, s.shadowTimerArmed, "obsolete callback must leave the later timer armed")
+	assert.True(t, s.initialTargetShadow.active)
+	assert.Zero(t, s.initialTargetShadowRequired.Count())
+
+	now++
+	s.LockedShadowTimerFired(secondGeneration)
+	assert.False(t, s.shadowTimerArmed)
+	assert.False(t, s.initialTargetShadow.active)
+	assert.EqualValues(t, 1, s.initialTargetShadowRequired.Counts()["inf"])
+}
+
 func TestSnakeShedByPriorityMetric(t *testing.T) {
 	snake := NewSnake[string](SnakeConfig{})
 	exporter := newFakeExporter()
