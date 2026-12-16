@@ -107,20 +107,20 @@ func TestTabletGatewaySnakeReadShed(t *testing.T) {
 	unavailable := vterrors.New(vtrpcpb.Code_UNAVAILABLE, "alternate query failed")
 
 	for _, tc := range []struct {
-		name                            string
-		firstErr, alternateErr, wantErr error
-		wantRetries                     int
-		noAlternate, noBudget           bool
-		primary, rdonly                 bool
-		canceled                        bool
-		stream, partial, reserved       bool
+		name                                string
+		firstErr, alternateErr, wantErr     error
+		wantAlternateCalls, wantShedRetries int
+		noAlternate, noBudget               bool
+		primary, rdonly                     bool
+		canceled                            bool
+		stream, partial, reserved           bool
 	}{
-		{name: "another replica", firstErr: shed, wantRetries: 1},
-		{name: "early stream shed", firstErr: shed, stream: true, wantRetries: 1},
+		{name: "another replica", firstErr: shed, wantAlternateCalls: 1, wantShedRetries: 1},
+		{name: "early stream shed", firstErr: shed, stream: true, wantAlternateCalls: 1, wantShedRetries: 1},
 		{name: "no alternate", firstErr: shed, noAlternate: true, wantErr: shed},
 		{name: "no budget", firstErr: shed, noBudget: true, wantErr: shed},
-		{name: "repeated shed exhausts budget", firstErr: shed, alternateErr: shed, wantRetries: 2, wantErr: shed},
-		{name: "alternate query error", firstErr: shed, alternateErr: unavailable, wantRetries: 1, wantErr: unavailable},
+		{name: "repeated shed exhausts budget", firstErr: shed, alternateErr: shed, wantAlternateCalls: 2, wantShedRetries: 2, wantErr: shed},
+		{name: "alternate unavailable uses remaining budget", firstErr: shed, alternateErr: unavailable, wantAlternateCalls: 2, wantShedRetries: 1, wantErr: unavailable},
 		{name: "generic resource exhausted", firstErr: generic, wantErr: generic},
 		{name: "primary", firstErr: shed, primary: true, wantErr: shed},
 		{name: "rdonly", firstErr: shed, rdonly: true, wantErr: shed},
@@ -195,8 +195,8 @@ func TestTabletGatewaySnakeReadShed(t *testing.T) {
 			}
 			assert.Equal(t, 1, first.calls)
 			assert.Equal(t, 0, other.calls)
-			assert.Equal(t, tc.wantRetries, alternate.calls)
-			assert.EqualValues(t, tc.wantRetries, snakeReadShedRetries.Get()-retriesBefore)
+			assert.Equal(t, tc.wantAlternateCalls, alternate.calls)
+			assert.EqualValues(t, tc.wantShedRetries, snakeReadShedRetries.Get()-retriesBefore)
 		})
 	}
 }
