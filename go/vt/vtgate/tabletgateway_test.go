@@ -26,10 +26,14 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"vitess.io/vitess/go/test/utils"
 	"vitess.io/vitess/go/vt/vttablet/queryservice"
 
+	"vitess.io/vitess/go/mysql/sqlerror"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/discovery"
 	querypb "vitess.io/vitess/go/vt/proto/query"
@@ -38,6 +42,7 @@ import (
 	"vitess.io/vitess/go/vt/topo"
 	"vitess.io/vitess/go/vt/vterrors"
 	"vitess.io/vitess/go/vt/vttablet/sandboxconn"
+	"vitess.io/vitess/go/vt/vttablet/tabletconn"
 )
 
 func TestTabletGatewayExecute(t *testing.T) {
@@ -66,6 +71,122 @@ func TestTabletGatewayExecuteStream(t *testing.T) {
 		func(t *testing.T, sc *sandboxconn.SandboxConn, want int64) {
 			assert.Equal(t, want, sc.ExecCount.Load())
 		})
+}
+
+type loadShedConn struct {
+	queryservice.QueryService
+	err     error
+	calls   int
+	partial bool
+	cancel  context.CancelFunc
+}
+
+func (c *loadShedConn) Execute(context.Context, *querypb.Target, string, map[string]*querypb.BindVariable, int64, int64, *querypb.ExecuteOptions) (*sqltypes.Result, error) {
+	c.calls++
+	if c.cancel != nil {
+		c.cancel()
+	}
+	return &sqltypes.Result{}, c.err
+}
+
+func (c *loadShedConn) StreamExecute(_ context.Context, _ *querypb.Target, _ string, _ map[string]*querypb.BindVariable, _, _ int64, _ *querypb.ExecuteOptions, callback func(*sqltypes.Result) error) error {
+	c.calls++
+	if c.partial {
+		if err := callback(&sqltypes.Result{}); err != nil {
+			return err
+		}
+	}
+	return c.err
+}
+
+func TestTabletGatewayLoadShed(t *testing.T) {
+	wireErr, err := status.New(codes.ResourceExhausted, "connection pool load shed").WithDetails(&errdetails.ErrorInfo{Domain: "vitess.io", Reason: "LOAD_SHED"})
+	require.NoError(t, err)
+	shed := tabletconn.ErrorFromGRPC(wireErr.Err())
+	generic := tabletconn.ErrorFromGRPC(status.Error(codes.ResourceExhausted, "connection pool load shed"))
+	unavailable := vterrors.New(vtrpcpb.Code_UNAVAILABLE, "alternate query failed")
+
+	for _, tc := range []struct {
+		name                                string
+		firstErr, alternateErr, wantErr     error
+		wantAlternateCalls, wantShedRetries int
+		noAlternate, noBudget               bool
+		primary, rdonly                     bool
+		canceled                            bool
+		stream, partial                     bool
+	}{
+		{name: "another replica", firstErr: shed, wantAlternateCalls: 1, wantShedRetries: 1},
+		{name: "early stream shed", firstErr: shed, stream: true, wantAlternateCalls: 1, wantShedRetries: 1},
+		{name: "no alternate", firstErr: shed, noAlternate: true, wantErr: shed},
+		{name: "no budget", firstErr: shed, noBudget: true, wantErr: shed},
+		{name: "repeated shed exhausts budget", firstErr: shed, alternateErr: shed, wantAlternateCalls: 2, wantShedRetries: 2, wantErr: shed},
+		{name: "alternate unavailable uses remaining budget", firstErr: shed, alternateErr: unavailable, wantAlternateCalls: 2, wantShedRetries: 1, wantErr: unavailable},
+		{name: "generic resource exhausted", firstErr: generic, wantErr: generic},
+		{name: "primary", firstErr: shed, primary: true, wantErr: shed},
+		{name: "rdonly", firstErr: shed, rdonly: true, wantErr: shed},
+		{name: "canceled", firstErr: shed, canceled: true, wantErr: shed},
+		{name: "partial stream", firstErr: shed, stream: true, partial: true, wantErr: shed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(utils.LeakCheckContext(t))
+			defer cancel()
+			retriesBefore := loadShedRetries.Get()
+			hc := discovery.NewFakeHealthCheck(nil)
+			tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "local")
+			defer tg.Close(ctx)
+			tg.retryCount = 2
+			if tc.noBudget {
+				tg.retryCount = 0
+			}
+			tabletType := topodatapb.TabletType_REPLICA
+			otherType := topodatapb.TabletType_PRIMARY
+			if tc.primary {
+				tabletType, otherType = otherType, tabletType
+			} else if tc.rdonly {
+				tabletType = topodatapb.TabletType_RDONLY
+			}
+			add := func(cell, host string, typ topodatapb.TabletType, c *loadShedConn) {
+				hc.AddFakeTablet(cell, host, 1, "ks", "0", typ, true, 0, nil, func(*topodatapb.Tablet) queryservice.QueryService {
+					return c
+				})
+			}
+			first := &loadShedConn{err: tc.firstErr, partial: tc.partial}
+			if tc.canceled {
+				first.cancel = cancel
+			}
+			add("local", "first", tabletType, first)
+			other := &loadShedConn{}
+			add("local", "other", otherType, other)
+			alternate := &loadShedConn{err: tc.alternateErr}
+			if !tc.noAlternate {
+				for _, host := range []string{"second", "third", "fourth"} {
+					add("remote", host, tabletType, alternate)
+				}
+			}
+			target := &querypb.Target{Keyspace: "ks", Shard: "0", TabletType: tabletType}
+			var err error
+			if tc.stream {
+				err = tg.StreamExecute(ctx, target, "select 1", nil, 0, 0, nil, func(*sqltypes.Result) error { return nil })
+			} else {
+				_, err = tg.Execute(ctx, target, "select 1", nil, 0, 0, nil)
+			}
+			if tc.wantErr == nil {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorContains(t, err, tc.wantErr.Error())
+				assert.Equal(t, vterrors.Code(tc.wantErr), vterrors.Code(err))
+				if tc.wantErr == shed {
+					mysqlErr := sqlerror.NewSQLErrorFromError(err)
+					require.IsType(t, &sqlerror.SQLError{}, mysqlErr)
+					assert.Equal(t, sqlerror.ERTooManyUserConnections, mysqlErr.(*sqlerror.SQLError).Number())
+				}
+			}
+			assert.Equal(t, 1, first.calls)
+			assert.Equal(t, 0, other.calls)
+			assert.Equal(t, tc.wantAlternateCalls, alternate.calls)
+			assert.EqualValues(t, tc.wantShedRetries, loadShedRetries.Get()-retriesBefore)
+		})
+	}
 }
 
 func TestTabletGatewayBegin(t *testing.T) {

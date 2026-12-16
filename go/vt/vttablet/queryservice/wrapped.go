@@ -23,6 +23,7 @@ import (
 	"vitess.io/vitess/go/sqltypes"
 	binlogdatapb "vitess.io/vitess/go/vt/proto/binlogdata"
 	querypb "vitess.io/vitess/go/vt/proto/query"
+	topodatapb "vitess.io/vitess/go/vt/proto/topodata"
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/vterrors"
 )
@@ -74,6 +75,10 @@ func canRetry(ctx context.Context, err error) bool {
 		return true
 	}
 	return false
+}
+
+func canRetryLoadShed(ctx context.Context, target *querypb.Target, err error) bool {
+	return target.GetTabletType() == topodatapb.TabletType_REPLICA && ctx.Err() == nil && vterrors.IsLoadShed(err)
 }
 
 // wrapFatalTxErrorInVTError will wrap the given error if we are in a transaction and the error is a fatal tx error.
@@ -225,7 +230,7 @@ func (ws *wrappedService) Execute(ctx context.Context, target *querypb.Target, q
 		var innerErr error
 		qr, innerErr = conn.Execute(ctx, target, query, bindVars, transactionID, reservedID, options)
 		// You cannot retry if you're in a transaction.
-		retryable := canRetry(ctx, innerErr) && (!inDedicatedConn)
+		retryable := !inDedicatedConn && (canRetry(ctx, innerErr) || canRetryLoadShed(ctx, target, innerErr))
 		return retryable, innerErr
 	})
 	return qr, wrapFatalTxErrorInVTError(err, transactionID != 0, vterrors.VT15001)
@@ -241,7 +246,7 @@ func (ws *wrappedService) StreamExecute(ctx context.Context, target *querypb.Tar
 			return callback(qr)
 		})
 		// You cannot restart a stream once it's sent results.
-		retryable := canRetry(ctx, innerErr) && (!streamingStarted)
+		retryable := !streamingStarted && (canRetry(ctx, innerErr) || (!inDedicatedConn && canRetryLoadShed(ctx, target, innerErr)))
 		return retryable, innerErr
 	})
 	return wrapFatalTxErrorInVTError(err, transactionID != 0, vterrors.VT15001)

@@ -31,6 +31,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"vitess.io/vitess/go/mysql/collations"
+	"vitess.io/vitess/go/stats"
 	"vitess.io/vitess/go/vt/discovery"
 	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/logutil"
@@ -63,6 +64,8 @@ var (
 	balancerKeyspaces   []string
 
 	logCollations = logutil.NewThrottledLogger("CollationInconsistent", 1*time.Minute)
+
+	loadShedRetries = stats.NewCounter("LoadShedRetries", "Tablet RPCs retried after pre-execution load shedding")
 )
 
 func init() {
@@ -406,6 +409,9 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 
 		gw.updateDefaultConnCollation(tabletLastUsed)
 
+		if vterrors.IsLoadShed(err) {
+			loadShedRetries.Add(1)
+		}
 		startTime := time.Now()
 		var canRetry bool
 		canRetry, err = inner(ctx, target, th.Conn)

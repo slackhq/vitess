@@ -32,11 +32,13 @@ import (
 
 	"vitess.io/vitess/go/mysql/config"
 	"vitess.io/vitess/go/mysql/sqlerror"
+	"vitess.io/vitess/go/pools/smartconnpool"
 	"vitess.io/vitess/go/stats"
 	"vitess.io/vitess/go/streamlog"
 	"vitess.io/vitess/go/vt/callerid"
 	"vitess.io/vitess/go/vt/sidecardb"
 	"vitess.io/vitess/go/vt/vtenv"
+	"vitess.io/vitess/go/vt/vttablet/tabletconn"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/tx"
 
 	"vitess.io/vitess/go/mysql/fakesqldb"
@@ -1862,6 +1864,29 @@ func TestHandleExecTabletError(t *testing.T) {
 	want = "Sql: \"select * from test_table\", BindVars: {}"
 	if !strings.Contains(tl.getLog(0), want) {
 		t.Errorf("error log %s, want '%s'", tl.getLog(0), want)
+	}
+}
+
+func TestLoadShedTabletRPCError(t *testing.T) {
+	ctx := t.Context()
+	env := vtenv.NewTestEnv()
+	tsv := NewTabletServer(ctx, env, "TabletServerTest", tabletenv.NewDefaultConfig(), memorytopo.NewServer(ctx, ""), &topodatapb.TabletAlias{}, stats.NewCountersWithSingleLabel("", "Resilient srvtopo server operations", "type"))
+	for _, tc := range []struct {
+		name   string
+		err    error
+		marked bool
+	}{
+		{name: "pool shed before execution", err: smartconnpool.ErrPoolLoadShed, marked: true},
+		{name: "other resource exhaustion", err: vterrors.New(vtrpcpb.Code_RESOURCE_EXHAUSTED, "other resource limit")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := tsv.convertAndLogError(ctx, "call p()", nil, tc.err, nil)
+			marked := tsv.convertAndLogError(ctx, "call p()", nil, markLoadShed(tc.err), nil)
+			decoded := tabletconn.ErrorFromGRPC(vterrors.ToGRPC(marked))
+			assert.Equal(t, tc.marked, vterrors.IsLoadShed(decoded))
+			assert.Equal(t, vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.Code(decoded))
+			assert.EqualError(t, decoded, tabletconn.ErrorFromGRPC(vterrors.ToGRPC(original)).Error())
+		})
 	}
 }
 
