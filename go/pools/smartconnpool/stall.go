@@ -375,8 +375,9 @@ func (dbc *Pooled[C]) stalled(pool *ConnPool[C], s *stallTimer, gen uint64) {
 
 // RecordQueryTime samples the time of a query the borrower ran on dbc into
 // the pool's calm mean, when dbc still holds a token and the pool is calm:
-// the other connections in flight, holding a token or escaped, are fewer than
-// the token limit, and nobody is waiting. The token limit stands in for a
+// the other connections in flight, holding a token or escaped, leave at least
+// one token free besides dbc's own (with a token limit of 1, dbc alone in
+// flight is calm), and nobody is waiting. The token limit stands in for a
 // measured floor of how many queries the host runs without queueing, which
 // doesn't exist yet. The borrower calls it after StopStallTimer, so an
 // escaped query isn't sampled.
@@ -401,6 +402,8 @@ func (dbc *Pooled[C]) calm() bool {
 		return false
 	}
 	a := pool.admission
+	// Calm leaves at least one token free besides the sampled query's own;
+	// with a single token, the query alone in flight counts.
 	others := a.inUse.Load() + a.escaped.Load() - 1
-	return others < a.limit.Load() && pool.wait.numWaiting() == 0
+	return others < max(a.limit.Load()-1, 1) && pool.wait.numWaiting() == 0
 }

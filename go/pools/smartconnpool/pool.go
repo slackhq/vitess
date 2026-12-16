@@ -253,6 +253,8 @@ func (pool *ConnPool[C]) open() {
 	pool.runWorker(closeChan, 100*time.Millisecond, func(now time.Time) bool {
 		if pool.admissionOn() {
 			pool.checkStranded(now)
+			// GOMAXPROCS follows cgroup CPU limit changes at runtime.
+			pool.admission.stall.refreshProcs()
 			return true
 		}
 		if pool.admission != nil {

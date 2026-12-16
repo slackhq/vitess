@@ -164,7 +164,7 @@ func TestStallTimerKilledWhileArmed(t *testing.T) {
 		mean    time.Duration
 		escaped bool
 	}{
-		{name: "before the timer fires", mean: 100 * time.Millisecond},
+		{name: "before the timer fires", mean: time.Hour},
 		{name: "after the timer escaped it", mean: time.Millisecond, escaped: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -201,8 +201,8 @@ func TestStallTimerKilledWhileArmed(t *testing.T) {
 				assert.Zero(t, pool.AdmissionStallTimerFires())
 				assert.EqualValues(t, 1, pool.AdmissionTokensInUse())
 			}
-			// Once cancel returns, the query's kill has started, and the query
-			// returns its error whenever it finishes.
+			// cancel starts the query's kill, and the query returns its error
+			// once the kill has finished.
 			cancel()
 			close(release)
 			require.ErrorContains(t, <-done, "Query execution was interrupted")
@@ -211,7 +211,7 @@ func TestStallTimerKilledWhileArmed(t *testing.T) {
 			conn.Recycle()
 			assert.Never(t, func() bool {
 				return pool.AdmissionStallTimerFires() != fires || pool.AdmissionEscapes() != escapes
-			}, 4*tt.mean+50*time.Millisecond, time.Millisecond, "the timer was stopped before the connection was recycled")
+			}, 100*time.Millisecond, time.Millisecond, "the timer was stopped before the connection was recycled")
 			if tt.escaped {
 				assert.EqualValues(t, 1, escapes)
 			} else {

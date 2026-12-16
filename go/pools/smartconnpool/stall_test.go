@@ -438,7 +438,7 @@ func TestAdmissionCalmMean(t *testing.T) {
 	})
 
 	t.Run("samples only token holders while calm", func(t *testing.T) {
-		p := newStallTestPool(t, 4, 2, 2, 10*time.Millisecond, nil)
+		p := newStallTestPool(t, 4, 3, 2, 10*time.Millisecond, nil)
 		p.admission.stall.epoch = time.Now().Add(-time.Hour)
 		assert.Equal(t, 10*time.Millisecond, p.AdmissionCalmMean())
 
@@ -450,7 +450,7 @@ func TestAdmissionCalmMean(t *testing.T) {
 
 		second := p.mustGet(t, nil)
 		first.RecordQueryTime(time.Second)
-		assert.EqualValues(t, 2, p.AdmissionCalmSamples(), "every token is in use, but the one other query is below the limit")
+		assert.EqualValues(t, 2, p.AdmissionCalmSamples(), "a token is still free besides the sampled query's own")
 
 		require.True(t, second.Escape())
 		second.RecordQueryTime(time.Second)
@@ -461,7 +461,7 @@ func TestAdmissionCalmMean(t *testing.T) {
 		third := p.mustGet(t, nil)
 		first.RecordQueryTime(time.Second)
 		third.RecordQueryTime(time.Second)
-		assert.EqualValues(t, 3, p.AdmissionCalmSamples(), "the other queries in flight fill the token limit")
+		assert.EqualValues(t, 3, p.AdmissionCalmSamples(), "every token is in use")
 
 		third.Recycle()
 		first.RecordQuerySince(time.Now().Add(-time.Second))
