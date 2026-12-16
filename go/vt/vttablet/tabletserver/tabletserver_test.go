@@ -1873,18 +1873,15 @@ func TestLoadShedTabletRPCError(t *testing.T) {
 	tsv := NewTabletServer(ctx, env, "TabletServerTest", tabletenv.NewDefaultConfig(), memorytopo.NewServer(ctx, ""), &topodatapb.TabletAlias{}, stats.NewCountersWithSingleLabel("", "Resilient srvtopo server operations", "type"))
 	for _, tc := range []struct {
 		name   string
-		connID int64
 		err    error
 		marked bool
 	}{
 		{name: "pool shed before execution", err: smartconnpool.ErrPoolLoadShed, marked: true},
-		{name: "dedicated connection", connID: 1, err: smartconnpool.ErrPoolLoadShed},
 		{name: "other resource exhaustion", err: vterrors.New(vtrpcpb.Code_RESOURCE_EXHAUSTED, "other resource limit")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			qre := QueryExecutor{connID: tc.connID}
 			original := tsv.convertAndLogError(ctx, "call p()", nil, tc.err, nil)
-			marked := tsv.convertAndLogError(ctx, "call p()", nil, qre.markLoadShed(tc.err), nil)
+			marked := tsv.convertAndLogError(ctx, "call p()", nil, markLoadShed(tc.err), nil)
 			decoded := tabletconn.ErrorFromGRPC(vterrors.ToGRPC(marked))
 			assert.Equal(t, tc.marked, vterrors.IsLoadShed(decoded))
 			assert.Equal(t, vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.Code(decoded))

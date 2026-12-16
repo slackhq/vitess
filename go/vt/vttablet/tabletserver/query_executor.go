@@ -824,7 +824,7 @@ func (qre *QueryExecutor) getConn() (*connpool.PooledConn, error) {
 		qre.logStats.WaitingForConnection += time.Since(start)
 	}(time.Now())
 	conn, err := qre.tsv.qe.conns.Get(ctx, qre.setting)
-	return conn, qre.markLoadShed(err)
+	return conn, markLoadShed(err)
 }
 
 func (qre *QueryExecutor) getStreamConn() (*connpool.PooledConn, error) {
@@ -835,11 +835,11 @@ func (qre *QueryExecutor) getStreamConn() (*connpool.PooledConn, error) {
 		qre.logStats.WaitingForConnection += time.Since(start)
 	}(time.Now())
 	conn, err := qre.tsv.qe.streamConns.Get(ctx, qre.setting)
-	return conn, qre.markLoadShed(err)
+	return conn, markLoadShed(err)
 }
 
-func (qre *QueryExecutor) markLoadShed(err error) error {
-	if qre.connID == 0 && err == smartconnpool.ErrPoolLoadShed {
+func markLoadShed(err error) error {
+	if err == smartconnpool.ErrPoolLoadShed {
 		return vterrors.MarkLoadShed(err)
 	}
 	return err

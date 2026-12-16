@@ -113,7 +113,7 @@ func TestTabletGatewayLoadShed(t *testing.T) {
 		noAlternate, noBudget               bool
 		primary, rdonly                     bool
 		canceled                            bool
-		stream, partial, reserved           bool
+		stream, partial                     bool
 	}{
 		{name: "another replica", firstErr: shed, wantAlternateCalls: 1, wantShedRetries: 1},
 		{name: "early stream shed", firstErr: shed, stream: true, wantAlternateCalls: 1, wantShedRetries: 1},
@@ -126,8 +126,6 @@ func TestTabletGatewayLoadShed(t *testing.T) {
 		{name: "rdonly", firstErr: shed, rdonly: true, wantErr: shed},
 		{name: "canceled", firstErr: shed, canceled: true, wantErr: shed},
 		{name: "partial stream", firstErr: shed, stream: true, partial: true, wantErr: shed},
-		{name: "reserved", firstErr: shed, reserved: true, wantErr: shed},
-		{name: "reserved stream", firstErr: shed, stream: true, reserved: true, wantErr: shed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(utils.LeakCheckContext(t))
@@ -147,40 +145,30 @@ func TestTabletGatewayLoadShed(t *testing.T) {
 			} else if tc.rdonly {
 				tabletType = topodatapb.TabletType_RDONLY
 			}
-			add := func(cell, host string, typ topodatapb.TabletType, c *loadShedConn) *topodatapb.TabletAlias {
-				var alias *topodatapb.TabletAlias
-				hc.AddFakeTablet(cell, host, 1, "ks", "0", typ, true, 0, nil, func(tablet *topodatapb.Tablet) queryservice.QueryService {
-					alias = tablet.Alias
+			add := func(cell, host string, typ topodatapb.TabletType, c *loadShedConn) {
+				hc.AddFakeTablet(cell, host, 1, "ks", "0", typ, true, 0, nil, func(*topodatapb.Tablet) queryservice.QueryService {
 					return c
 				})
-				return alias
 			}
 			first := &loadShedConn{err: tc.firstErr, partial: tc.partial}
 			if tc.canceled {
 				first.cancel = cancel
 			}
-			firstAlias := add("local", "first", tabletType, first)
+			add("local", "first", tabletType, first)
 			other := &loadShedConn{}
 			add("local", "other", otherType, other)
 			alternate := &loadShedConn{err: tc.alternateErr}
-			if !tc.noAlternate && !tc.primary {
+			if !tc.noAlternate {
 				for _, host := range []string{"second", "third", "fourth"} {
 					add("remote", host, tabletType, alternate)
 				}
 			}
 			target := &querypb.Target{Keyspace: "ks", Shard: "0", TabletType: tabletType}
-			var qs queryservice.QueryService = tg
-			var reservedID int64
 			var err error
-			if tc.reserved {
-				reservedID = 1
-				qs, err = tg.QueryServiceByAlias(ctx, firstAlias, target)
-				require.NoError(t, err)
-			}
 			if tc.stream {
-				err = qs.StreamExecute(ctx, target, "select 1", nil, 0, reservedID, nil, func(*sqltypes.Result) error { return nil })
+				err = tg.StreamExecute(ctx, target, "select 1", nil, 0, 0, nil, func(*sqltypes.Result) error { return nil })
 			} else {
-				_, err = qs.Execute(ctx, target, "select 1", nil, 0, reservedID, nil)
+				_, err = tg.Execute(ctx, target, "select 1", nil, 0, 0, nil)
 			}
 			if tc.wantErr == nil {
 				assert.NoError(t, err)
