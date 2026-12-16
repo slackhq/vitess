@@ -229,6 +229,7 @@ func (ws *wrappedService) Execute(ctx context.Context, target *querypb.Target, q
 	err = ws.wrapper(ctx, target, ws.impl, "Execute", inDedicatedConn, func(ctx context.Context, target *querypb.Target, conn QueryService) (bool, error) {
 		var innerErr error
 		qr, innerErr = conn.Execute(ctx, target, query, bindVars, transactionID, reservedID, options)
+		// You cannot retry if you're in a transaction.
 		retryable := !inDedicatedConn && (canRetry(ctx, innerErr) || canRetrySnakeReadShed(ctx, target, innerErr))
 		return retryable, innerErr
 	})
