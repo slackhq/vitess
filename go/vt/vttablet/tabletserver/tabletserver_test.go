@@ -1867,7 +1867,7 @@ func TestHandleExecTabletError(t *testing.T) {
 	}
 }
 
-func TestSnakeReadShedTabletRPCError(t *testing.T) {
+func TestLoadShedTabletRPCError(t *testing.T) {
 	ctx := t.Context()
 	env := vtenv.NewTestEnv()
 	tsv := NewTabletServer(ctx, env, "TabletServerTest", tabletenv.NewDefaultConfig(), memorytopo.NewServer(ctx, ""), &topodatapb.TabletAlias{}, stats.NewCountersWithSingleLabel("", "Resilient srvtopo server operations", "type"))
@@ -1884,9 +1884,9 @@ func TestSnakeReadShedTabletRPCError(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			qre := QueryExecutor{connID: tc.connID}
 			original := tsv.convertAndLogError(ctx, "call p()", nil, tc.err, nil)
-			marked := tsv.convertAndLogError(ctx, "call p()", nil, qre.markSnakeReadShed(tc.err), nil)
+			marked := tsv.convertAndLogError(ctx, "call p()", nil, qre.markLoadShed(tc.err), nil)
 			decoded := tabletconn.ErrorFromGRPC(vterrors.ToGRPC(marked))
-			assert.Equal(t, tc.marked, vterrors.IsSnakeReadShed(decoded))
+			assert.Equal(t, tc.marked, vterrors.IsLoadShed(decoded))
 			assert.Equal(t, vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.Code(decoded))
 			assert.EqualError(t, decoded, tabletconn.ErrorFromGRPC(vterrors.ToGRPC(original)).Error())
 		})

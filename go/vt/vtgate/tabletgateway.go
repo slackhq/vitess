@@ -65,7 +65,7 @@ var (
 
 	logCollations = logutil.NewThrottledLogger("CollationInconsistent", 1*time.Minute)
 
-	snakeReadShedRetries = stats.NewCounter("SnakeReadShedRetries", "Tablet RPCs retried after a Snake read shed")
+	loadShedRetries = stats.NewCounter("LoadShedRetries", "Tablet RPCs retried after pre-execution load shedding")
 )
 
 func init() {
@@ -409,8 +409,8 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 
 		gw.updateDefaultConnCollation(tabletLastUsed)
 
-		if vterrors.IsSnakeReadShed(err) {
-			snakeReadShedRetries.Add(1)
+		if vterrors.IsLoadShed(err) {
+			loadShedRetries.Add(1)
 		}
 		startTime := time.Now()
 		var canRetry bool

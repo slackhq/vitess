@@ -33,8 +33,8 @@ func ErrorFromGRPC(err error) error {
 	}
 	decoded := vterrors.FromGRPC(err)
 	converted := vterrors.New(vterrors.Code(decoded), "vttablet: "+decoded.Error())
-	if vterrors.IsSnakeReadShed(decoded) {
-		return vterrors.MarkSnakeReadShed(converted)
+	if vterrors.IsLoadShed(decoded) {
+		return vterrors.MarkLoadShed(converted)
 	}
 	return converted
 }

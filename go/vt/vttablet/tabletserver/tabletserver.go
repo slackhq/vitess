@@ -1633,7 +1633,7 @@ func (tsv *TabletServer) convertAndLogError(ctx context.Context, sql string, bin
 		return nil
 	}
 
-	snakeReadShed := vterrors.IsSnakeReadShed(err)
+	loadShed := vterrors.IsLoadShed(err)
 	errCode := convertErrorCode(err)
 	tsv.stats.ErrorCounters.Add(errCode.String(), 1)
 
@@ -1697,8 +1697,8 @@ func (tsv *TabletServer) convertAndLogError(ctx context.Context, sql string, bin
 	}
 
 	err = vterrors.TruncateError(err, tsv.TruncateErrorLen)
-	if snakeReadShed {
-		err = vterrors.MarkSnakeReadShed(err)
+	if loadShed {
+		err = vterrors.MarkLoadShed(err)
 	}
 	return err
 }

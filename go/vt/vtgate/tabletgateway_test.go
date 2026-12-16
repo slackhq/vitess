@@ -73,7 +73,7 @@ func TestTabletGatewayExecuteStream(t *testing.T) {
 		})
 }
 
-type snakeShedConn struct {
+type loadShedConn struct {
 	queryservice.QueryService
 	err     error
 	calls   int
@@ -81,7 +81,7 @@ type snakeShedConn struct {
 	cancel  context.CancelFunc
 }
 
-func (c *snakeShedConn) Execute(context.Context, *querypb.Target, string, map[string]*querypb.BindVariable, int64, int64, *querypb.ExecuteOptions) (*sqltypes.Result, error) {
+func (c *loadShedConn) Execute(context.Context, *querypb.Target, string, map[string]*querypb.BindVariable, int64, int64, *querypb.ExecuteOptions) (*sqltypes.Result, error) {
 	c.calls++
 	if c.cancel != nil {
 		c.cancel()
@@ -89,7 +89,7 @@ func (c *snakeShedConn) Execute(context.Context, *querypb.Target, string, map[st
 	return &sqltypes.Result{}, c.err
 }
 
-func (c *snakeShedConn) StreamExecute(_ context.Context, _ *querypb.Target, _ string, _ map[string]*querypb.BindVariable, _, _ int64, _ *querypb.ExecuteOptions, callback func(*sqltypes.Result) error) error {
+func (c *loadShedConn) StreamExecute(_ context.Context, _ *querypb.Target, _ string, _ map[string]*querypb.BindVariable, _, _ int64, _ *querypb.ExecuteOptions, callback func(*sqltypes.Result) error) error {
 	c.calls++
 	if c.partial {
 		if err := callback(&sqltypes.Result{}); err != nil {
@@ -99,8 +99,8 @@ func (c *snakeShedConn) StreamExecute(_ context.Context, _ *querypb.Target, _ st
 	return c.err
 }
 
-func TestTabletGatewaySnakeReadShed(t *testing.T) {
-	wireErr, err := status.New(codes.ResourceExhausted, "connection pool load shed").WithDetails(&errdetails.ErrorInfo{Domain: "vitess.io", Reason: "SNAKE_READ_SHED"})
+func TestTabletGatewayLoadShed(t *testing.T) {
+	wireErr, err := status.New(codes.ResourceExhausted, "connection pool load shed").WithDetails(&errdetails.ErrorInfo{Domain: "vitess.io", Reason: "LOAD_SHED"})
 	require.NoError(t, err)
 	shed := tabletconn.ErrorFromGRPC(wireErr.Err())
 	generic := tabletconn.ErrorFromGRPC(status.Error(codes.ResourceExhausted, "connection pool load shed"))
@@ -132,7 +132,7 @@ func TestTabletGatewaySnakeReadShed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(utils.LeakCheckContext(t))
 			defer cancel()
-			retriesBefore := snakeReadShedRetries.Get()
+			retriesBefore := loadShedRetries.Get()
 			hc := discovery.NewFakeHealthCheck(nil)
 			tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "local")
 			defer tg.Close(ctx)
@@ -147,7 +147,7 @@ func TestTabletGatewaySnakeReadShed(t *testing.T) {
 			} else if tc.rdonly {
 				tabletType = topodatapb.TabletType_RDONLY
 			}
-			add := func(cell, host string, typ topodatapb.TabletType, c *snakeShedConn) *topodatapb.TabletAlias {
+			add := func(cell, host string, typ topodatapb.TabletType, c *loadShedConn) *topodatapb.TabletAlias {
 				var alias *topodatapb.TabletAlias
 				hc.AddFakeTablet(cell, host, 1, "ks", "0", typ, true, 0, nil, func(tablet *topodatapb.Tablet) queryservice.QueryService {
 					alias = tablet.Alias
@@ -155,14 +155,14 @@ func TestTabletGatewaySnakeReadShed(t *testing.T) {
 				})
 				return alias
 			}
-			first := &snakeShedConn{err: tc.firstErr, partial: tc.partial}
+			first := &loadShedConn{err: tc.firstErr, partial: tc.partial}
 			if tc.canceled {
 				first.cancel = cancel
 			}
 			firstAlias := add("local", "first", tabletType, first)
-			other := &snakeShedConn{}
+			other := &loadShedConn{}
 			add("local", "other", otherType, other)
-			alternate := &snakeShedConn{err: tc.alternateErr}
+			alternate := &loadShedConn{err: tc.alternateErr}
 			if !tc.noAlternate && !tc.primary {
 				for _, host := range []string{"second", "third", "fourth"} {
 					add("remote", host, tabletType, alternate)
@@ -196,7 +196,7 @@ func TestTabletGatewaySnakeReadShed(t *testing.T) {
 			assert.Equal(t, 1, first.calls)
 			assert.Equal(t, 0, other.calls)
 			assert.Equal(t, tc.wantAlternateCalls, alternate.calls)
-			assert.EqualValues(t, tc.wantShedRetries, snakeReadShedRetries.Get()-retriesBefore)
+			assert.EqualValues(t, tc.wantShedRetries, loadShedRetries.Get()-retriesBefore)
 		})
 	}
 }

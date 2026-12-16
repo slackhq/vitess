@@ -48,24 +48,24 @@ func truncateError(err error) string {
 }
 
 const (
-	snakeReadShedDomain = "vitess.io"
-	snakeReadShedReason = "SNAKE_READ_SHED"
+	loadShedDomain = "vitess.io"
+	loadShedReason = "LOAD_SHED"
 )
 
-type snakeReadShedError struct{ error }
+type loadShedError struct{ error }
 
-func (e *snakeReadShedError) Unwrap() error { return e.error }
-func (e *snakeReadShedError) Cause() error  { return e.error }
+func (e *loadShedError) Unwrap() error { return e.error }
+func (e *loadShedError) Cause() error  { return e.error }
 
-// MarkSnakeReadShed marks a read rejected by Snake before execution.
-func MarkSnakeReadShed(err error) error {
-	return &snakeReadShedError{err}
+// MarkLoadShed marks an error from load shedding before query execution.
+func MarkLoadShed(err error) error {
+	return &loadShedError{err}
 }
 
-// IsSnakeReadShed reports whether an error is a marked Snake read rejection.
-func IsSnakeReadShed(err error) bool {
+// IsLoadShed reports whether an error is marked as pre-execution load shedding.
+func IsLoadShed(err error) bool {
 	for ; err != nil; err = Cause(err) {
-		if _, ok := errors.AsType[*snakeReadShedError](err); ok {
+		if _, ok := errors.AsType[*loadShedError](err); ok {
 			return true
 		}
 	}
@@ -78,8 +78,8 @@ func ToGRPC(err error) error {
 		return nil
 	}
 	s := status.New(codes.Code(Code(err)), truncateError(err))
-	if s.Code() == codes.ResourceExhausted && IsSnakeReadShed(err) {
-		if marked, err := s.WithDetails(&errdetails.ErrorInfo{Domain: snakeReadShedDomain, Reason: snakeReadShedReason}); err == nil {
+	if s.Code() == codes.ResourceExhausted && IsLoadShed(err) {
+		if marked, err := s.WithDetails(&errdetails.ErrorInfo{Domain: loadShedDomain, Reason: loadShedReason}); err == nil {
 			s = marked
 		}
 	}
@@ -101,8 +101,8 @@ func FromGRPC(err error) error {
 	}
 	for _, detail := range s.Details() {
 		info, _ := detail.(*errdetails.ErrorInfo)
-		if info.GetDomain() == snakeReadShedDomain && info.GetReason() == snakeReadShedReason {
-			return MarkSnakeReadShed(converted)
+		if info.GetDomain() == loadShedDomain && info.GetReason() == loadShedReason {
+			return MarkLoadShed(converted)
 		}
 	}
 	return converted

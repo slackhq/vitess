@@ -77,8 +77,8 @@ func canRetry(ctx context.Context, err error) bool {
 	return false
 }
 
-func canRetrySnakeReadShed(ctx context.Context, target *querypb.Target, err error) bool {
-	return target.GetTabletType() == topodatapb.TabletType_REPLICA && ctx.Err() == nil && vterrors.IsSnakeReadShed(err)
+func canRetryLoadShed(ctx context.Context, target *querypb.Target, err error) bool {
+	return target.GetTabletType() == topodatapb.TabletType_REPLICA && ctx.Err() == nil && vterrors.IsLoadShed(err)
 }
 
 // wrapFatalTxErrorInVTError will wrap the given error if we are in a transaction and the error is a fatal tx error.
@@ -230,7 +230,7 @@ func (ws *wrappedService) Execute(ctx context.Context, target *querypb.Target, q
 		var innerErr error
 		qr, innerErr = conn.Execute(ctx, target, query, bindVars, transactionID, reservedID, options)
 		// You cannot retry if you're in a transaction.
-		retryable := !inDedicatedConn && (canRetry(ctx, innerErr) || canRetrySnakeReadShed(ctx, target, innerErr))
+		retryable := !inDedicatedConn && (canRetry(ctx, innerErr) || canRetryLoadShed(ctx, target, innerErr))
 		return retryable, innerErr
 	})
 	return qr, wrapFatalTxErrorInVTError(err, transactionID != 0, vterrors.VT15001)
@@ -246,7 +246,7 @@ func (ws *wrappedService) StreamExecute(ctx context.Context, target *querypb.Tar
 			return callback(qr)
 		})
 		// You cannot restart a stream once it's sent results.
-		retryable := !streamingStarted && (canRetry(ctx, innerErr) || (!inDedicatedConn && canRetrySnakeReadShed(ctx, target, innerErr)))
+		retryable := !streamingStarted && (canRetry(ctx, innerErr) || (!inDedicatedConn && canRetryLoadShed(ctx, target, innerErr)))
 		return retryable, innerErr
 	})
 	return wrapFatalTxErrorInVTError(err, transactionID != 0, vterrors.VT15001)
