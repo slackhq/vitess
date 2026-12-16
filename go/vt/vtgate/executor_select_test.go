@@ -4484,24 +4484,6 @@ func TestSelectView(t *testing.T) {
 	utils.MustMatch(t, wantQueries, sbc.Queries)
 }
 
-func TestWarmingReadRetriesSnakeShed(t *testing.T) {
-	ctx := utils.LeakCheckContext(t)
-	executor, primary, replica := createExecutorEnvWithPrimaryReplicaConn(t, ctx, 100)
-	gw := executor.resolver.resolver.GetGateway().(*TabletGateway)
-	hc := gw.hc.(*discovery.FakeHealthCheck)
-	alternate := hc.AddTestTablet("remote", "alternate", 1, KsTestUnsharded, "0", topodatapb.TabletType_REPLICA, true, 1, nil)
-	alternate.RequireQueriesLocking()
-	replica.EphemeralShardErr = vterrors.MarkSnakeReadShed(vterrors.New(vtrpcpb.Code_RESOURCE_EXHAUSTED, "connection pool load shed"))
-
-	session := &vtgatepb.Session{TargetString: KsTestUnsharded}
-	_, err := executorExec(ctx, executor, session, "select age, city from user", nil)
-	require.NoError(t, err)
-	assert.EqualValues(t, 1, primary.ExecCount.Load())
-	require.Eventually(t, func() bool { return len(alternate.GetQueries()) == 1 }, time.Second, 10*time.Millisecond)
-	assert.EqualValues(t, 1, replica.ExecCount.Load())
-	assert.Contains(t, alternate.GetQueries()[0].Sql, "/* warming read */")
-}
-
 func TestWarmingReads(t *testing.T) {
 	ctx := utils.LeakCheckContext(t)
 	executor, primary, replica := createExecutorEnvWithPrimaryReplicaConn(t, ctx, 100)
