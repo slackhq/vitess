@@ -323,7 +323,7 @@ func TestInitialTargetShadow_DeadlineTimerCompletesWithoutTraffic(t *testing.T) 
 	require.True(t, s.shadowTimerArmed)
 
 	now.Store(initialTargetShadowMaxIntervalNs)
-	s.LockedShadowTimerFired(s.shadowTimerGeneration)
+	s.LockedShadowTimerFired()
 
 	assert.Equal(t, int64(1), histogram.Count())
 	assert.Equal(t, int64(1), histogram.Counts()["inf"])

@@ -33,7 +33,7 @@ type (
 		DefaultPriority  int
 		Mode             func() Mode
 		DropTimerFired   func()
-		ShadowTimerFired func(generation uint64)
+		ShadowTimerFired func()
 	}
 
 	// Snake owns queueing and shedding; its caller owns execution capacity and handoff.
@@ -42,13 +42,12 @@ type (
 		dropTimer      *time.Timer
 		dropTimerArmed bool
 		// Kept separately from dropNextNs to measure scheduler delay.
-		dropTimerExpectedNs   int64
-		shadowTimer           *time.Timer
-		shadowTimerArmed      bool
-		shadowTimerGeneration uint64
-		cfg                   SnakeConfig
-		clockFunc             func() int64
-		length                atomic.Int64
+		dropTimerExpectedNs int64
+		shadowTimer         *time.Timer
+		shadowTimerArmed    bool
+		cfg                 SnakeConfig
+		clockFunc           func() int64
+		length              atomic.Int64
 
 		shedCount                 atomic.Int64
 		memoryPressureDropCount   atomic.Int64
@@ -486,12 +485,8 @@ func (s *Snake[T]) lockedScheduleShadowTimer(delayNs int64) {
 		return
 	}
 	s.shadowTimerArmed = true
-	s.shadowTimerGeneration++
-	if fire := s.cfg.ShadowTimerFired; fire != nil {
-		generation := s.shadowTimerGeneration
-		s.shadowTimer = time.AfterFunc(time.Duration(delayNs)*time.Nanosecond, func() {
-			fire(generation)
-		})
+	if s.cfg.ShadowTimerFired != nil {
+		s.shadowTimer = time.AfterFunc(time.Duration(delayNs)*time.Nanosecond, s.cfg.ShadowTimerFired)
 	}
 }
 
@@ -505,8 +500,8 @@ func (s *Snake[T]) lockedStopShadowTimer() {
 	}
 }
 
-func (s *Snake[T]) LockedShadowTimerFired(generation uint64) {
-	if !s.shadowTimerArmed || generation != s.shadowTimerGeneration {
+func (s *Snake[T]) LockedShadowTimerFired() {
+	if !s.shadowTimerArmed {
 		return
 	}
 	s.shadowTimerArmed = false

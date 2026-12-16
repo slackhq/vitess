@@ -88,39 +88,6 @@ func TestSnakeMemoryPressurePrefersOlderMigratedWaiterAtSamePriority(t *testing.
 	snake.Enqueue("second replacement", 70)
 }
 
-func TestSnakeStaleShadowTimerCannotConsumeLaterArm(t *testing.T) {
-	cfg := defaultSnakeConfig()
-	cfg.Mode = func() Mode { return ModeShadow }
-	s := NewSnake[string](cfg)
-	var now int64
-	s.clockFunc = func() int64 { return now }
-	s.q.nowNs = s.clockFunc
-
-	first, _ := s.Enqueue("first burst", 1)
-	require.True(t, s.shadowTimerArmed)
-	firstGeneration := s.shadowTimerGeneration
-	now++
-	_, evicted := s.DropForMemoryPressure(2)
-	require.False(t, evicted)
-	require.False(t, s.shadowTimerArmed)
-	require.True(t, s.Cancel(first))
-	s.Enqueue("second burst", 1)
-	require.True(t, s.shadowTimerArmed)
-	secondGeneration := s.shadowTimerGeneration
-
-	now = initialTargetShadowMaxIntervalNs
-	s.LockedShadowTimerFired(firstGeneration)
-	require.True(t, s.shadowTimerArmed, "obsolete callback must leave the later timer armed")
-	assert.True(t, s.initialTargetShadow.active)
-	assert.Zero(t, s.initialTargetShadowRequired.Count())
-
-	now++
-	s.LockedShadowTimerFired(secondGeneration)
-	assert.False(t, s.shadowTimerArmed)
-	assert.False(t, s.initialTargetShadow.active)
-	assert.EqualValues(t, 1, s.initialTargetShadowRequired.Counts()["inf"])
-}
-
 func TestSnakeShedByPriorityMetric(t *testing.T) {
 	snake := NewSnake[string](SnakeConfig{})
 	exporter := newFakeExporter()

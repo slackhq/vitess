@@ -376,11 +376,11 @@ func (wl *waitlist[C]) runDropTimer() {
 	wl.reject(dropped)
 }
 
-func (wl *waitlist[C]) runShadowTimer(generation uint64) {
+func (wl *waitlist[C]) runShadowTimer() {
 	wl.mu.Lock()
 	dropped := wl.transitionLocked()
 	if wl.activeMode != loadshed.ModeOff {
-		wl.snake.LockedShadowTimerFired(generation)
+		wl.snake.LockedShadowTimerFired()
 	}
 	wl.mu.Unlock()
 	wl.reject(dropped)
