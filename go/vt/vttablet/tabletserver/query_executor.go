@@ -839,7 +839,7 @@ func (qre *QueryExecutor) getStreamConn() (*connpool.PooledConn, error) {
 }
 
 func (qre *QueryExecutor) markSnakeReadShed(err error) error {
-	if qre.connID == 0 && err == smartconnpool.ErrPoolLoadShed && qre.plan.CanRetrySnakeShed {
+	if qre.connID == 0 && err == smartconnpool.ErrPoolLoadShed {
 		return vterrors.MarkSnakeReadShed(err)
 	}
 	return err

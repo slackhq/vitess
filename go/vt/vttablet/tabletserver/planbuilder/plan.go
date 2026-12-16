@@ -178,9 +178,6 @@ type Plan struct {
 
 	// NeedsReservedConn indicates at a reserved connection is needed to execute this plan
 	NeedsReservedConn bool
-
-	// CanRetrySnakeShed indicates a SELECT eligible for retry after pre-execution load shedding.
-	CanRetrySnakeShed bool
 }
 
 // TableName returns the table name for the plan.
@@ -264,7 +261,6 @@ func Build(env *vtenv.Environment, statement sqlparser.Statement, tables map[str
 	}
 	plan.AllTables = lookupAllTables(statement, tables)
 	plan.Permissions = BuildPermissions(statement)
-	plan.CanRetrySnakeShed = !plan.NeedsReservedConn && canRetrySnakeShed(statement)
 	return plan, nil
 }
 
@@ -289,27 +285,7 @@ func BuildStreaming(statement sqlparser.Statement, tables map[string]*schema.Tab
 		return nil, vterrors.Errorf(vtrpcpb.Code_FAILED_PRECONDITION, "%s not allowed for streaming", sqlparser.ASTToStatementType(statement))
 	}
 	plan.AllTables = lookupAllTables(statement, tables)
-	plan.CanRetrySnakeShed = canRetrySnakeShed(statement)
 	return plan, nil
-}
-
-func canRetrySnakeShed(statement sqlparser.Statement) bool {
-	if _, ok := statement.(sqlparser.SelectStatement); !ok {
-		return false
-	}
-	eligible := true
-	_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
-		switch n := node.(type) {
-		case sqlparser.SelectStatement:
-			eligible = eligible && n.GetLock() == sqlparser.NoLock
-		case *sqlparser.SelectInto, *sqlparser.AssignmentExpr, *sqlparser.LockingFunc, *sqlparser.Nextval:
-			eligible = false
-		case *sqlparser.FuncExpr:
-			eligible = eligible && !(n.Name.EqualString("last_insert_id") && len(n.Exprs) > 0)
-		}
-		return eligible, nil
-	}, statement)
-	return eligible
 }
 
 // BuildMessageStreaming builds a plan for message streaming.

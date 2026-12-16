@@ -56,7 +56,6 @@ import (
 	"vitess.io/vitess/go/vt/tableacl/simpleacl"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/vterrors"
-	"vitess.io/vitess/go/vt/vttablet/tabletserver/planbuilder"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/tabletenv"
 
 	querypb "vitess.io/vitess/go/vt/proto/query"
@@ -1873,32 +1872,19 @@ func TestSnakeReadShedTabletRPCError(t *testing.T) {
 	env := vtenv.NewTestEnv()
 	tsv := NewTabletServer(ctx, env, "TabletServerTest", tabletenv.NewDefaultConfig(), memorytopo.NewServer(ctx, ""), &topodatapb.TabletAlias{}, stats.NewCountersWithSingleLabel("", "Resilient srvtopo server operations", "type"))
 	for _, tc := range []struct {
-		sql    string
-		stream bool
+		name   string
+		connID int64
+		err    error
 		marked bool
 	}{
-		{sql: "select 1", marked: true},
-		{sql: "select 1 union all select 2", stream: true, marked: true},
-		{sql: "select 1 for update"},
-		{sql: "select @x := 1", stream: true},
-		{sql: "select LAST_INSERT_ID(42)"},
-		{sql: "call p()", stream: true},
-		{sql: "update t set a = 1"},
+		{name: "pool shed before execution", err: smartconnpool.ErrPoolLoadShed, marked: true},
+		{name: "dedicated connection", connID: 1, err: smartconnpool.ErrPoolLoadShed},
+		{name: "other resource exhaustion", err: vterrors.New(vtrpcpb.Code_RESOURCE_EXHAUSTED, "other resource limit")},
 	} {
-		t.Run(tc.sql, func(t *testing.T) {
-			stmt, err := env.Parser().Parse(tc.sql)
-			require.NoError(t, err)
-			var plan *planbuilder.Plan
-			if tc.stream {
-				plan, err = planbuilder.BuildStreaming(stmt, nil)
-			} else {
-				plan, err = planbuilder.Build(env, stmt, nil, "", false)
-			}
-			require.NoError(t, err)
-			qre := QueryExecutor{plan: &TabletPlan{Plan: plan}}
-			raw := smartconnpool.ErrPoolLoadShed
-			original := tsv.convertAndLogError(ctx, tc.sql, nil, raw, nil)
-			marked := tsv.convertAndLogError(ctx, tc.sql, nil, qre.markSnakeReadShed(raw), nil)
+		t.Run(tc.name, func(t *testing.T) {
+			qre := QueryExecutor{connID: tc.connID}
+			original := tsv.convertAndLogError(ctx, "call p()", nil, tc.err, nil)
+			marked := tsv.convertAndLogError(ctx, "call p()", nil, qre.markSnakeReadShed(tc.err), nil)
 			decoded := tabletconn.ErrorFromGRPC(vterrors.ToGRPC(marked))
 			assert.Equal(t, tc.marked, vterrors.IsSnakeReadShed(decoded))
 			assert.Equal(t, vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.Code(decoded))
