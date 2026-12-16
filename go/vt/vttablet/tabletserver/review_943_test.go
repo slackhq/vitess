@@ -129,20 +129,3 @@ func BenchmarkReview943_ModeCallback(b *testing.B) {
 		})
 	}
 }
-
-// The PR adds this call to every Execute, successful or not, in every mode.
-func BenchmarkReview943_QueryTimingsByErrorCodeAdd(b *testing.B) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	db, tsv := setupTabletServerTest(b, ctx, "")
-	defer db.Close()
-	defer tsv.StopService()
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	b.RunParallel(func(pb *testing.PB) {
-		for pb.Next() {
-			tsv.stats.QueryTimingsByErrorCode.Add("OK", time.Millisecond)
-		}
-	})
-}

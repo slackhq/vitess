@@ -398,7 +398,7 @@ func TestReview943_Char_ModeSkewWithinOneOperation(t *testing.T) {
 			shed += len(s.LockedDropTimerFired())
 		}
 		require.Equal(t, enqueued-dequeued-shed-cancelled, s.Len(), "iteration %d", i)
-		require.Equal(t, s.Len(), s.q.lockedLen(), "iteration %d", i)
+		require.Equal(t, s.Len(), s.q.len(), "iteration %d", i)
 		require.Equal(t, s.Len(), s.q.droppableLen, "iteration %d", i)
 	}
 	drained := s.Drain()
