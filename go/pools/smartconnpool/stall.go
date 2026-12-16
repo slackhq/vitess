@@ -82,8 +82,11 @@ type stallState struct {
 	// procs is GOMAXPROCS for the backstop, read by refreshProcs.
 	procs    atomic.Int64
 	runnable func() (int64, bool)
-	decayNs  float64
-	epoch    time.Time
+	// measureBaseline is whether runnable is mysqldRunnable, which needs the
+	// runnable threads outside mysqld measured.
+	measureBaseline bool
+	decayNs         float64
+	epoch           time.Time
 
 	_ cacheLinePad
 
@@ -105,7 +108,8 @@ func (s *stallState) init(config AdmissionConfig) {
 	s.refreshProcs()
 	s.runnable = config.Runnable
 	if s.runnable == nil {
-		s.runnable = hostRunnable
+		s.runnable = mysqldRunnable
+		s.measureBaseline = true
 	}
 	s.decayNs = float64(max(config.MeanDecay, 0))
 	s.epoch = time.Now()
@@ -116,6 +120,10 @@ func (s *stallState) setMultiple(multiple float64) {
 	if multiple > 0 && !math.IsInf(multiple, 1) {
 		s.multiple.Store(math.Float64bits(multiple))
 	}
+}
+
+func (s *stallState) backstopOn() bool {
+	return math.Float64frombits(s.backstop.Load()) > 0
 }
 
 func (s *stallState) setBackstop(backstop float64) {
@@ -180,7 +188,7 @@ func (s *stallState) sample(elapsed time.Duration) {
 	s.samples.Add(1)
 }
 
-// overBackstop reports whether the host's runnable threads are at least the
+// overBackstop reports whether the runnable threads are at least the
 // escape backstop times GOMAXPROCS, as refreshProcs last read it. A runnable
 // count that can't be read is never over it.
 func (s *stallState) overBackstop() bool {
@@ -225,7 +233,7 @@ func (pool *ConnPool[C]) SetAdmissionStallMultiple(multiple float64) {
 }
 
 // AdmissionEscapeBackstop returns the escape backstop: escapes are refused
-// while the host's runnable threads are at least this many times GOMAXPROCS.
+// while mysqld's runnable threads are at least this many times GOMAXPROCS.
 // 0 means no backstop.
 func (pool *ConnPool[C]) AdmissionEscapeBackstop() float64 {
 	if pool.admission == nil {
@@ -242,6 +250,19 @@ func (pool *ConnPool[C]) SetAdmissionEscapeBackstop(backstop float64) {
 	}
 	pool.admission.stall.refreshProcs()
 	pool.admission.stall.setBackstop(backstop)
+	pool.admission.startBaseline()
+}
+
+// AdmissionRunnableBaseline returns the host's mean runnable threads outside
+// mysqld over the last second, rounded, which the escape backstop subtracts
+// from the host's runnable threads. It is the same for every pool with
+// admission, and 0 until some pool enables admission with a backstop above 0,
+// while it can't be measured, and for a pool without admission.
+func (pool *ConnPool[C]) AdmissionRunnableBaseline() int64 {
+	if pool.admission == nil {
+		return 0
+	}
+	return procBaseline.load()
 }
 
 // AdmissionCalmMean returns the time-decayed mean time of the queries

@@ -634,7 +634,7 @@ func TestLoadavgReader(t *testing.T) {
 		if _, err := os.Stat("/proc/loadavg"); err != nil {
 			t.Skip("no /proc/loadavg")
 		}
-		v, ok := hostRunnable()
+		v, ok := procLoadavg.runnable()
 		assert.True(t, ok)
 		assert.Positive(t, v, "this thread is runnable")
 	})

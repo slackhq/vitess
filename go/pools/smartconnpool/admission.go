@@ -47,17 +47,23 @@ type AdmissionConfig struct {
 	MeanDecay time.Duration
 	// MeanSeed is the calm mean before the first calm sample.
 	MeanSeed time.Duration
-	// EscapeBackstop refuses escapes while the host's runnable threads are at
+	// EscapeBackstop refuses escapes while mysqld's runnable threads are at
 	// least EscapeBackstop times GOMAXPROCS. 0 turns the backstop off.
-	// /proc/loadavg counts runnable threads on the whole host, not in this
-	// process's cgroup, while GOMAXPROCS follows the cgroup CPU limit, so in a
-	// CPU-limited container on a larger host the backstop refuses more escapes
-	// than the container's own load warrants. Tablets run vttablet directly on
-	// their hosts, where the two agree. GOMAXPROCS is read when the pool is
-	// created, when admission is enabled, and when the backstop is set.
+	// mysqld's runnable threads are the host's, from /proc/loadavg, minus the
+	// host's mean runnable threads outside mysqld over the last second,
+	// measured once admission is enabled with a backstop above 0. Until it
+	// has been measured, and with no mysqld process in view or
+	// /proc/schedstat unreadable, they are the host's. /proc/loadavg counts
+	// the whole host, not this process's cgroup, while GOMAXPROCS follows the
+	// cgroup CPU limit, so in a CPU-limited container on a larger host the
+	// backstop refuses more escapes than the container's own load warrants.
+	// Tablets run vttablet directly on their hosts, where the two agree.
+	// GOMAXPROCS is read when the pool is created, when admission is enabled,
+	// and when the backstop is set.
 	EscapeBackstop float64
-	// Runnable returns the host's runnable thread count, or false when it
-	// can't be read. nil reads it from /proc/loadavg.
+	// Runnable returns the runnable thread count the backstop compares, or
+	// false when it can't be read. nil reads mysqld's, as EscapeBackstop
+	// describes.
 	Runnable func() (int64, bool)
 }
 
@@ -94,7 +100,17 @@ func newAdmission(config AdmissionConfig) *admission {
 	a.limit.Store(max(config.Tokens, 0))
 	a.longLane.Store(max(config.LongLane, 0))
 	a.stall.init(config)
+	a.startBaseline()
 	return a
+}
+
+// startBaseline starts measuring the runnable threads outside mysqld once
+// admission is on with a backstop that reads them, so the measurement is
+// ready before the first escape.
+func (a *admission) startBaseline() {
+	if a.stall.measureBaseline && a.enabled.Load() && a.stall.backstopOn() {
+		startRunnableBaseline()
+	}
 }
 
 // admissionOn reports whether borrows currently need a token.
@@ -150,6 +166,7 @@ func (pool *ConnPool[C]) SetAdmissionEnabled(enabled bool) error {
 		a.stall.refreshProcs()
 	}
 	a.enabled.Store(enabled)
+	a.startBaseline()
 	pool.admitWaiters()
 	return nil
 }

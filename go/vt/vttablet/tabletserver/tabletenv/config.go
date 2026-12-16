@@ -249,7 +249,7 @@ func registerAdmissionFlags(fs *pflag.FlagSet, pool string, cfg *AdmissionConfig
 	fs.Float64Var(&cfg.StallMultiple, "loadshed-"+pool+"-admission-stall-multiple", defaultCfg.StallMultiple, "How many calm means an "+pool+" query runs before its stall timer fires. Must be > 0.")
 	fs.DurationVar(&cfg.MeanDecay, "loadshed-"+pool+"-admission-mean-decay", defaultCfg.MeanDecay, "Time constant of the time-decayed calm mean of "+pool+" query times. Must be > 0.")
 	fs.DurationVar(&cfg.MeanSeed, "loadshed-"+pool+"-admission-mean-seed", defaultCfg.MeanSeed, "Calm mean of "+pool+" query times before any query is sampled. Must be > 0.")
-	fs.Float64Var(&cfg.EscapeBackstop, "loadshed-"+pool+"-admission-escape-backstop", defaultCfg.EscapeBackstop, "Refuse "+pool+" escapes while the host's runnable threads are at least this many times GOMAXPROCS. 0 means no backstop.")
+	fs.Float64Var(&cfg.EscapeBackstop, "loadshed-"+pool+"-admission-escape-backstop", defaultCfg.EscapeBackstop, "Refuse "+pool+" escapes while mysqld's runnable threads (the host's when mysqld's can't be measured) are at least this many times GOMAXPROCS. 0 means no backstop.")
 }
 
 func registerLoadshedFlags(fs *pflag.FlagSet, pool string, cfg *LoadshedConfig, defaultCfg LoadshedConfig) {
@@ -512,9 +512,10 @@ type (
 		StallMultiple float64
 		MeanDecay     time.Duration
 		MeanSeed      time.Duration
-		// EscapeBackstop refuses escapes while the host's runnable threads,
-		// from /proc/loadavg, are at least this many times GOMAXPROCS.
-		// /proc/loadavg counts the whole host, not the cgroup, while
+		// EscapeBackstop refuses escapes while mysqld's runnable threads, the
+		// host's from /proc/loadavg minus the host's mean runnable threads
+		// outside mysqld over the last second, are at least this many times
+		// GOMAXPROCS. /proc/loadavg counts the whole host, not the cgroup, while
 		// GOMAXPROCS follows the cgroup CPU limit, so in a CPU-limited
 		// container on a larger host the backstop refuses more escapes than
 		// the container's own load warrants. Tablets run vttablet directly on

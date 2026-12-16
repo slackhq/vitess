@@ -33,14 +33,9 @@ const (
 	loadavgReopenAfter = time.Second
 )
 
+// procLoadavg reads the host's runnable thread count. The count is host-wide,
+// not limited to this process's cgroup.
 var procLoadavg = newLoadavgReader("/proc/loadavg")
-
-// hostRunnable returns the host's runnable thread count, or false when
-// /proc/loadavg can't be read. The count is host-wide, not limited to this
-// process's cgroup.
-func hostRunnable() (int64, bool) {
-	return procLoadavg.runnable()
-}
 
 // loadavgFile is the part of an open /proc/loadavg the reader uses.
 type loadavgFile interface {

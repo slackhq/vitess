@@ -1129,6 +1129,9 @@ func (pool *ConnPool[C]) RegisterStats(stats *servenv.Exporter, name string) {
 	stats.NewCounterFunc(name+"AdmissionCalmSamples", "Tablet server conn pool admission query times sampled into the calm mean", func() int64 {
 		return pool.AdmissionCalmSamples()
 	})
+	stats.NewGaugeFunc(name+"AdmissionRunnableBaseline", "Host's mean runnable threads outside mysqld over the last second, subtracted from the host's runnable threads for the tablet server conn pool admission escape backstop", func() int64 {
+		return pool.AdmissionRunnableBaseline()
+	})
 	stats.NewCounterDurationFunc(name+"AdmissionStrandedWaitTime", "Tablet server conn pool time waiters were queued while a token and a connection were free", func() time.Duration {
 		return pool.AdmissionStrandedWaitTime()
 	})

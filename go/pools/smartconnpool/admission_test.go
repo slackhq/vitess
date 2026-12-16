@@ -674,6 +674,7 @@ func TestAdmissionStats(t *testing.T) {
 		require.NotNil(t, v, name)
 		assert.JSONEq(t, want, v.String(), name)
 	}
+	require.NotNil(t, expvar.Get("AdmissionStatsPoolAdmissionRunnableBaseline"), "the baseline is sampled from the host, so only its presence is checked")
 	held.Recycle()
 	escaped.Recycle()
 
