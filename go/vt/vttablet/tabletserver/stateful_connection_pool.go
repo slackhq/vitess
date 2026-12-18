@@ -177,7 +177,7 @@ func (sf *StatefulConnectionPool) NewConn(ctx context.Context, options *querypb.
 	var conn *connpool.PooledConn
 	var err error
 	valveID := options.GetLoadshedValveId()
-	priority := priorityFromOptions(options, sf.env.Config().TxThrottlerDefaultPriority)
+	priority := priorityFromOptions(options, sf.env.Config().LoadshedTxDefaultPriority)
 	if tabletenv.IsLocalContext(ctx) {
 		priority = loadshed.PriorityUndroppable
 	}

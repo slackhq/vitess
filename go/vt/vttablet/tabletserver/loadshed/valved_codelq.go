@@ -113,7 +113,7 @@ func newValvedCoDelQueue[T any](cfg CoDelConfig, nowNs func() int64, scheduleDro
 }
 
 func (q *ValvedCoDelQueue[T]) lockedCurrentInterval() int64 {
-	return q.codelq.lockedCurrentInterval()
+	return q.codelq.currentInterval()
 }
 
 func (q *ValvedCoDelQueue[T]) lockedDroppableLen() int {
@@ -126,7 +126,7 @@ func (q *ValvedCoDelQueue[T]) lockedCount() int {
 
 // lockedLen returns the number of requests in the CoDel queue.
 func (q *ValvedCoDelQueue[T]) lockedLen() int {
-	return q.codelq.lockedLen()
+	return q.codelq.len()
 }
 
 func (q *ValvedCoDelQueue[T]) lockedValveDepth(valveID string) int {
@@ -135,7 +135,7 @@ func (q *ValvedCoDelQueue[T]) lockedValveDepth(valveID string) int {
 
 // lockedIsHealthy reports whether the CoDel queue is healthy.
 func (q *ValvedCoDelQueue[T]) lockedIsHealthy() bool {
-	return q.codelq.lockedIsHealthy()
+	return q.codelq.isHealthy()
 }
 
 func (q *ValvedCoDelQueue[T]) lockedNeedsAdvance() bool {
@@ -163,7 +163,7 @@ func (q *ValvedCoDelQueue[T]) lockedEnqueue(valveID string, priority int, priori
 }
 
 func (q *ValvedCoDelQueue[T]) lockedDrop(req *Request[T]) {
-	q.codelq.lockedRemove(req)
+	q.codelq.remove(req)
 	q.lockedRemovePriorityInheritor(req)
 	req.markDone(outcomeShed)
 	q.lockedPromoteOnEvict(req)
@@ -175,7 +175,7 @@ func (q *ValvedCoDelQueue[T]) lockedDrop(req *Request[T]) {
 // avoiding an O(N) scan of the valve.
 func (q *ValvedCoDelQueue[T]) lockedCancel(req *Request[T]) {
 	if req.codelqElem != nil {
-		q.codelq.lockedRemove(req)
+		q.codelq.remove(req)
 		q.lockedRemovePriorityInheritor(req)
 		req.markDone(outcomeCanceled)
 		q.lockedPromoteOnEvict(req)
@@ -210,9 +210,9 @@ func (q *ValvedCoDelQueue[T]) lockedRunTimer() []*Request[T] {
 // and off modes never warm the control law or drop.
 func (q *ValvedCoDelQueue[T]) lockedRunTimerIf(enabled bool) []*Request[T] {
 	if enabled {
-		q.codelq.lockedEnable()
+		q.codelq.enable()
 		var dropped []*Request[T]
-		q.codelq.lockedRunTimer(func() bool {
+		q.codelq.runTimer(func() bool {
 			req := q.lockedDropOne()
 			if req == nil {
 				return false
@@ -222,7 +222,7 @@ func (q *ValvedCoDelQueue[T]) lockedRunTimerIf(enabled bool) []*Request[T] {
 		})
 		return dropped
 	}
-	q.codelq.lockedDisable()
+	q.codelq.disable()
 	return nil
 }
 
@@ -230,7 +230,7 @@ func (q *ValvedCoDelQueue[T]) lockedDropOne() *Request[T] {
 	if q.codelq.droppableLen <= keepDroppableFloor {
 		return nil
 	}
-	elem := q.codelq.lockedFindLowestPriorityDroppable()
+	elem := q.codelq.findLowestPriorityDroppable()
 	if elem == nil {
 		return nil
 	}
@@ -240,7 +240,7 @@ func (q *ValvedCoDelQueue[T]) lockedDropOne() *Request[T] {
 }
 
 func (q *ValvedCoDelQueue[T]) lockedDequeue(r *Request[T]) {
-	q.codelq.lockedDequeue(r)
+	q.codelq.dequeue(r)
 	q.lockedRemovePriorityInheritor(r)
 	if r.valveID != "" {
 		delete(q.representativePerValve, r.valveID)
@@ -249,11 +249,11 @@ func (q *ValvedCoDelQueue[T]) lockedDequeue(r *Request[T]) {
 }
 
 func (q *ValvedCoDelQueue[T]) lockedPeek() *Request[T] {
-	return q.codelq.lockedPeek()
+	return q.codelq.peek()
 }
 
 func (q *ValvedCoDelQueue[T]) lockedFind(match func(T) bool) *Request[T] {
-	return q.codelq.lockedFind(match)
+	return q.codelq.find(match)
 }
 
 // --- private helpers ---
@@ -263,7 +263,7 @@ func (q *ValvedCoDelQueue[T]) lockedEnqueueToCoDel(req *Request[T], valveID stri
 		q.representativePerValve[valveID] = req
 	}
 	enabled := q.mode == nil || q.mode() == ModeEnabled
-	q.codelq.lockedEnqueueIf(req, enabled)
+	q.codelq.enqueueIf(req, enabled)
 }
 
 func (q *ValvedCoDelQueue[T]) lockedRemovePriorityInheritor(req *Request[T]) {

@@ -25,11 +25,11 @@ import (
 
 func dropAllFn(q *testCoDelQueue) func() bool {
 	return func() bool {
-		elem := q.lockedFindLowestPriorityDroppable()
+		elem := q.findLowestPriorityDroppable()
 		if elem == nil {
 			return false
 		}
-		q.lockedRemove(elem.Value)
+		q.remove(elem.Value)
 		return true
 	}
 }
@@ -57,7 +57,7 @@ func TestCoDelQueue_DequeueSheds_AfterEpisodeTornDown(t *testing.T) {
 	before := q.droppableLen
 	for i := 0; i < backlog+2; i++ {
 		rec.reset()
-		q.lockedRunTimer(dropAllFn(q))
+		q.runTimer(dropAllFn(q))
 		clock.advance(1_000_000_000) // keep drops due each cycle
 	}
 

@@ -106,7 +106,7 @@ func NewSnake[T any](cfg SnakeConfig) *Snake[T] {
 
 		initialTargetShadowRequired: stats.NewHistogram("", "", initialTargetShadowMetricCutoffsMs),
 	}
-	s.q = newValvedCoDelQueue[T](cfg.CoDel, defaultClock, s.lockedScheduleDropTimer, s.lockedStopDropTimer, s.mode)
+	s.q = newValvedCoDelQueue[T](cfg.CoDel, func() int64 { return s.clockFunc() }, s.lockedScheduleDropTimer, s.lockedStopDropTimer, s.mode)
 	return s
 }
 
@@ -255,7 +255,7 @@ func (s *Snake[T]) LockedMaybeInheritPriority(priorityInheritanceKey string, pri
 	}
 	if priority == PriorityUndroppable {
 		if req.codelqElem != nil {
-			s.q.codelq.lockedRemoveDroppable(req)
+			s.q.codelq.removeDroppable(req)
 		}
 		req.priority = priority
 		s.lockedObserveDropping()
