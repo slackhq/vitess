@@ -49,7 +49,9 @@ type (
 		clockFunc           func() int64
 		length              atomic.Int64
 
-		shedCount atomic.Int64
+		shedCount                 atomic.Int64
+		memoryPressureDropCount   atomic.Int64
+		memoryPressureRejectCount atomic.Int64
 		// shedByPriority breaks shedCount down by the shed request's priority label
 		// ("0" undroppable, "1" most important .. "100" least), so operators can
 		// see whether the queue is correctly shedding low-priority traffic first
@@ -116,21 +118,29 @@ func (s *Snake[T]) lockedObserveLengths() {
 }
 
 func (s *Snake[T]) Enqueue(value T, priority int) (*Request[T], []T) {
-	return s.enqueue(value, priority, true)
-}
-
-func (s *Snake[T]) EnqueueExisting(value T, priority int) (*Request[T], []T) {
 	return s.enqueue(value, priority, false)
 }
 
-func (s *Snake[T]) enqueue(value T, priority int, recordAcquire bool) (*Request[T], []T) {
+// EnqueueExisting keeps migrated waiters protected from CoDel, but retains their priority for memory pressure.
+func (s *Snake[T]) EnqueueExisting(value T, priority int) (*Request[T], []T) {
+	return s.enqueue(value, priority, true)
+}
+
+func (s *Snake[T]) recordAcquire(priority int) {
+	if s.acquireByPriority != nil {
+		s.acquireByPriority.Add([]string{strconv.Itoa(priority)}, 1)
+	}
+}
+
+func (s *Snake[T]) enqueue(value T, priority int, migrated bool) (*Request[T], []T) {
 	if !IsValidPriority(priority) {
 		priority = s.cfg.DefaultPriority
 	}
-	if recordAcquire && s.acquireByPriority != nil {
-		s.acquireByPriority.Add([]string{strconv.Itoa(priority)}, 1)
+	if !migrated {
+		s.recordAcquire(priority)
 	}
 	req := newRequest(value, priority)
+	req.codelqProtected = migrated
 	s.q.enqueueIf(req, s.loadsheddingAllowed())
 	s.length.Add(1)
 	s.lockedObserveInitialTargetShadow(nil)
@@ -226,6 +236,47 @@ func (s *Snake[T]) Cancel(req *Request[T]) bool {
 	s.lockedObserveLengths()
 	s.lockedObserveDropping()
 	return true
+}
+
+// DropForMemoryPressure removes the oldest eligible waiter in the lowest priority class, including priority 0 as a last resort.
+// On success the caller must enqueue the replacement under the same mutex; observers only see the final queue state.
+func (s *Snake[T]) DropForMemoryPressure(incomingPriority int) (T, bool) {
+	// Both eviction and admission rejection change the no-drop shadow workload.
+	if s.initialTargetShadow.active {
+		s.initialTargetShadowCensored.Add(1)
+		s.initialTargetShadow.reset(true)
+		s.lockedStopShadowTimer()
+	}
+	if !IsValidPriority(incomingPriority) {
+		incomingPriority = s.cfg.DefaultPriority
+	}
+	victim := s.q.droppable.max()
+	if s.q.migrated != nil {
+		// Migrated waiters were queued before any regular Snake arrivals.
+		if migrated := s.q.migrated.max(); migrated != nil && (victim == nil || migrated.priority >= victim.priority) {
+			victim = migrated
+		}
+	}
+	if victim == nil && incomingPriority == PriorityUndroppable {
+		victim = s.q.peek()
+	}
+	if victim == nil || victim.priority < incomingPriority {
+		s.recordAcquire(incomingPriority)
+		s.memoryPressureRejectCount.Add(1)
+		var zero T
+		return zero, false
+	}
+	// The replacement itself is not the start of a clean shadow burst.
+	if s.mode() == ModeShadow {
+		s.initialTargetShadow.waitingForDrain = true
+	}
+	value := victim.value
+	s.q.remove(victim)
+	s.length.Add(-1)
+	var zero T
+	victim.value = zero
+	s.memoryPressureDropCount.Add(1)
+	return value, true
 }
 
 func (s *Snake[T]) CancelMatching(match func(T) bool) bool {

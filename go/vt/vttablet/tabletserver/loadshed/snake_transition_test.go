@@ -69,6 +69,25 @@ func TestSnakeEnqueueExistingDoesNotCountAcquire(t *testing.T) {
 	assert.Equal(t, map[string]int64{"1": 1}, exporter.multiCounters["SnakeTestAcquireByPriority"].Counts())
 }
 
+func TestSnakeMemoryPressurePrefersOlderMigratedWaiterAtSamePriority(t *testing.T) {
+	snake := NewSnake[string](defaultSnakeConfig())
+	snake.EnqueueExisting("migrated zero", PriorityUndroppable)
+	snake.EnqueueExisting("migrated low", 70)
+	regular, _ := snake.Enqueue("new low", 70)
+
+	require.Same(t, regular, snake.q.droppable.max(), "CoDel must not select migrated waiters")
+	require.Equal(t, 1, snake.q.droppableLen)
+	victim, ok := snake.DropForMemoryPressure(70)
+	require.True(t, ok)
+	assert.Equal(t, "migrated low", victim)
+	snake.Enqueue("replacement", 70)
+
+	victim, ok = snake.DropForMemoryPressure(70)
+	require.True(t, ok)
+	assert.Equal(t, "new low", victim)
+	snake.Enqueue("second replacement", 70)
+}
+
 func TestSnakeShedByPriorityMetric(t *testing.T) {
 	snake := NewSnake[string](SnakeConfig{})
 	exporter := newFakeExporter()

@@ -27,6 +27,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/loadshed"
 )
 
 var (
@@ -1027,6 +1029,30 @@ func TestPoolLoadShedPropagation(t *testing.T) {
 	conn.Recycle()
 	for range 5 {
 		<-errs
+	}
+}
+
+func TestPoolMemoryPressurePropagation(t *testing.T) {
+	var state TestState
+	p := NewPool(&Config[*TestConn]{
+		Capacity:               1,
+		PoolName:               "ConnPool",
+		PoolConfig:             newMutableTestPoolConfig(loadshed.ModeShadow),
+		MemoryPressureHeadDrop: true,
+	})
+	require.NotNil(t, p.wait.memoryPressure)
+	p.wait.memoryPressure = func() bool { return true }
+	p.Open(newConnector(&state), nil)
+	t.Cleanup(p.Close)
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	for _, setting := range []*Setting{nil, sFoo} {
+		conn, err := p.GetWithPriority(ctx, setting, 100)
+		require.NoError(t, err)
+		_, err = p.GetWithPriority(ctx, setting, 100)
+		conn.Recycle()
+		require.ErrorIs(t, err, ErrPoolMemoryPressure)
 	}
 }
 

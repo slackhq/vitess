@@ -55,7 +55,8 @@ type waiter[C Connection] struct {
 	conn chan *Pooled[C]
 	err  error
 	// age is the amount of cycles this client has been on the waitlist
-	age uint32
+	age      uint32
+	priority int
 }
 
 type waitlistQueues[C Connection] struct {
@@ -77,11 +78,13 @@ type waitlist[C Connection] struct {
 	onWait func()
 	// onWaiterCapReached is called when the waitlist has reached its maximum capacity.
 	onWaiterCapReached func()
+
+	memoryPressure func() bool
 }
 
 // waitForConn blocks until a connection with the given Setting is returned by another client,
 // or until the given context expires.
-// If maxWaiters is > 0, Snake is not enabled, and the waitlist already has that
+// If maxWaiters is > 0, Snake is off, and the waitlist already has that
 // many waiters, it returns ErrPoolWaiterCapReached immediately without blocking.
 // The returned connection may _not_ have the requested Setting. This function can
 // also return a `nil` connection even if our context has expired, if the pool has
@@ -90,7 +93,7 @@ func (wl *waitlist[C]) waitForConn(ctx context.Context, setting *Setting, closeC
 	elem := wl.nodes.Get().(*list.Element[waiter[C]])
 	defer wl.nodes.Put(elem)
 
-	elem.Value = waiter[C]{conn: elem.Value.conn, setting: setting}
+	elem.Value = waiter[C]{conn: elem.Value.conn, setting: setting, priority: priority}
 	var request *loadshed.Request[*list.Element[waiter[C]]]
 
 	// Fast path: reject early using an atomic read of the list length to avoid
@@ -104,7 +107,7 @@ func (wl *waitlist[C]) waitForConn(ctx context.Context, setting *Setting, closeC
 	// connections, new connections, settings stacks). There is no point in checking
 	// there when those requests can still get a connection without waiting. The cap
 	// is just for waiting.
-	if wl.waiterCapOn.Load() && wl.aboveWaiterCap(maxWaiters) && wl.desiredMode() != loadshed.ModeEnabled {
+	if wl.waiterCapOn.Load() && wl.aboveWaiterCap(maxWaiters) && wl.desiredMode() == loadshed.ModeOff {
 		if !dryRun {
 			if wl.onWaiterCapReached != nil {
 				wl.onWaiterCapReached()
@@ -121,10 +124,33 @@ func (wl *waitlist[C]) waitForConn(ctx context.Context, setting *Setting, closeC
 
 	wl.mu.Lock()
 	dropped := wl.transitionLocked()
+	var victim *list.Element[waiter[C]]
+	if wl.activeMode != loadshed.ModeOff && wl.memoryPressure != nil && wl.memoryPressure() {
+		select {
+		case <-closeChan:
+			wl.mu.Unlock()
+			wl.reject(dropped)
+			return nil, ErrConnPoolClosed
+		case <-ctx.Done():
+			wl.mu.Unlock()
+			wl.reject(dropped)
+			return nil, context.Cause(ctx)
+		default:
+		}
+		wl.transitioning.Store(true)
+		var ok bool
+		victim, ok = wl.snake.DropForMemoryPressure(priority)
+		if !ok {
+			wl.transitioning.Store(false)
+			wl.mu.Unlock()
+			wl.reject(dropped)
+			return nil, ErrPoolMemoryPressure
+		}
+	}
 	// Strict check: the list length may have changed since the lockless check
 	// above, so we verify again while holding the lock to guarantee the cap is
 	// never exceeded.
-	if wl.activeMode != loadshed.ModeEnabled && wl.aboveWaiterCap(maxWaiters) {
+	if wl.activeMode == loadshed.ModeOff && wl.aboveWaiterCap(maxWaiters) {
 		if wl.onWaiterCapReached != nil {
 			wl.onWaiterCapReached()
 		}
@@ -141,8 +167,15 @@ func (wl *waitlist[C]) waitForConn(ctx context.Context, setting *Setting, closeC
 		request, newlyDropped = wl.snake.Enqueue(elem, priority)
 		dropped = append(dropped, newlyDropped...)
 	}
+	if victim != nil {
+		wl.transitioning.Store(false)
+	}
 	wl.mu.Unlock()
 	wl.reject(dropped)
+	if victim != nil {
+		victim.Value.err = ErrPoolMemoryPressure
+		victim.Value.conn <- nil
+	}
 
 	select {
 	case <-closeChan:
@@ -358,7 +391,7 @@ func (wl *waitlist[C]) transitionLocked() []*list.Element[waiter[C]] {
 	if desiredMode == wl.activeMode {
 		return nil
 	}
-	if desiredMode == loadshed.ModeEnabled {
+	if desiredMode != loadshed.ModeOff {
 		wl.waiterCapOn.Store(false)
 	}
 
@@ -374,7 +407,7 @@ func (wl *waitlist[C]) transitionLocked() []*list.Element[waiter[C]] {
 		for elem := wl.list.Front(); elem != nil; {
 			next := elem.Next()
 			wl.list.Remove(elem)
-			_, newlyDropped := wl.snake.EnqueueExisting(elem, loadshed.PriorityUndroppable)
+			_, newlyDropped := wl.snake.EnqueueExisting(elem, elem.Value.priority)
 			dropped = append(dropped, newlyDropped...)
 			elem = next
 		}
@@ -384,7 +417,7 @@ func (wl *waitlist[C]) transitionLocked() []*list.Element[waiter[C]] {
 		}
 	}
 	wl.activeMode = desiredMode
-	if desiredMode != loadshed.ModeEnabled {
+	if desiredMode == loadshed.ModeOff {
 		wl.waiterCapOn.Store(true)
 	}
 	return dropped
@@ -412,7 +445,7 @@ func (wl *waitlist[C]) init(poolName string, config PoolConfig) {
 		desiredMode: snakeConfig.Mode,
 		activeMode:  activeMode,
 	}
-	wl.waiterCapOn.Store(activeMode != loadshed.ModeEnabled)
+	wl.waiterCapOn.Store(activeMode == loadshed.ModeOff)
 	wl.list.Init()
 	wl.snake = loadshed.NewSnake[*list.Element[waiter[C]]](snakeConfig)
 }
