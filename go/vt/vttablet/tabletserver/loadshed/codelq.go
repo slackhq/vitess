@@ -151,6 +151,10 @@ type (
 		dropNextNs   int64
 		count        int
 		droppableLen int
+		// droppable indexes the droppable queue entries by priority so the
+		// least-important one is found in O(1) rather than an O(n) scan. Kept in
+		// lockstep with droppableLen: every insert/remove pairs with a ++/--.
+		droppable droppableIndex[T]
 
 		cfg               CoDelConfig
 		nowNs             func() int64
@@ -168,6 +172,7 @@ func newCoDelQueue[T any](cfg CoDelConfig, nowNs func() int64, scheduleDropTimer
 		scheduleDropTimer: scheduleDropTimer,
 		stopDropTimer:     stopDropTimer,
 	}
+	q.droppable.init()
 	return q
 }
 
@@ -195,6 +200,7 @@ func (q *CoDelQueue[T]) enqueueIf(req *Request[T], enabled bool) {
 
 	if req.isDroppable() {
 		q.droppableLen++
+		q.droppable.insert(req)
 		if !enabled {
 			q.disable()
 			return
@@ -269,6 +275,7 @@ func (q *CoDelQueue[T]) remove(r *Request[T]) {
 
 	if r.isDroppable() {
 		q.droppableLen--
+		q.droppable.remove(r)
 		if q.droppableLen == 0 && q.dropping {
 			q.dropping = false
 		}
@@ -285,14 +292,15 @@ func (q *CoDelQueue[T]) dequeue(r *Request[T]) {
 	q.remove(r)
 }
 
-// findDroppable returns the oldest droppable element in the queue.
-func (q *CoDelQueue[T]) findDroppable() *list.Element[*Request[T]] {
-	for elem := q.queue.Front(); elem != nil; elem = elem.Next() {
-		if elem.Value.isDroppable() {
-			return elem
-		}
+// findLowestPriorityDroppable finds the least-important droppable
+// element in the queue — the oldest one at the highest numeric priority — or
+// nil if none exists. O(1) via the droppable priority index.
+func (q *CoDelQueue[T]) findLowestPriorityDroppable() *list.Element[*Request[T]] {
+	req := q.droppable.max()
+	if req == nil {
+		return nil
 	}
-	return nil
+	return req.codelqElem
 }
 
 // runTimer runs the CoDel drop logic. It is invoked both by the backstop
