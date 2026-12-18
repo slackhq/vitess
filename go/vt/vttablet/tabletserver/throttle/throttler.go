@@ -78,13 +78,20 @@ import (
 )
 
 const (
-	leaderCheckInterval            = 5 * time.Second
-	activeCollectInterval          = 250 * time.Millisecond // PRIMARY polls replicas
-	dormantCollectInterval         = 5 * time.Second        // PRIMARY polls replicas when dormant (no recent checks)
-	inventoryRefreshInterval       = 10 * time.Second       // Refreshing tablet inventory
-	metricsAggregateInterval       = 125 * time.Millisecond
-	throttledAppsSnapshotInterval  = 5 * time.Second
-	recentCheckRateLimiterInterval = 1 * time.Second // Ticker assisting in determining when the throttler was last checked
+	leaderCheckInterval      = 5 * time.Second
+	activeCollectInterval    = 250 * time.Millisecond // PRIMARY polls replicas
+	dormantCollectInterval   = 5 * time.Second        // PRIMARY polls replicas when dormant (no recent checks)
+	inventoryRefreshInterval = 10 * time.Second       // Refreshing tablet inventory
+	// dormantInventoryRefreshInterval paces the inventory refresh while the throttler is dormant (no recent checks).
+	// Nobody reads the aggregates then, so the topo reads that feed them slow down with the probes; the first
+	// check after a quiet period forces a refresh (see Operate). Only checks that request heartbeats end
+	// dormancy, so a check that skips them (CheckThrottler without --request-heartbeats, /throttler/check?s=true,
+	// the "vitess" app) may read a shard inventory up to this old on a dormant primary. Operate evaluates the
+	// pace on inventoryRefreshInterval ticks with half a tick of slack, so the pace holds at this interval.
+	dormantInventoryRefreshInterval = time.Minute
+	metricsAggregateInterval        = 125 * time.Millisecond
+	throttledAppsSnapshotInterval   = 5 * time.Second
+	recentCheckRateLimiterInterval  = 1 * time.Second // Ticker assisting in determining when the throttler was last checked
 
 	aggregatedMetricsExpiration = 5 * time.Second
 	recentAppsExpiration        = time.Hour
@@ -106,6 +113,7 @@ var (
 var (
 	statsThrottlerHeartbeatRequests    = stats.NewCounter("ThrottlerHeartbeatRequests", "heartbeat requests")
 	statsThrottlerProbeRecentlyChecked = stats.NewCounter("ThrottlerProbeRecentlyChecked", "probe recently checked")
+	statsThrottlerInventoryRefreshes   = stats.NewCounter("ThrottlerInventoryRefreshes", "tablet inventory refreshes (topo reads)")
 )
 
 func init() {
@@ -164,13 +172,17 @@ type Throttler struct {
 	isLeader  atomic.Bool
 	isOpen    atomic.Bool
 
-	leaderCheckInterval           time.Duration
-	activeCollectInterval         time.Duration
-	dormantCollectInterval        time.Duration
-	inventoryRefreshInterval      time.Duration
-	metricsAggregateInterval      time.Duration
-	throttledAppsSnapshotInterval time.Duration
-	dormantPeriod                 time.Duration
+	leaderCheckInterval             time.Duration
+	activeCollectInterval           time.Duration
+	dormantCollectInterval          time.Duration
+	inventoryRefreshInterval        time.Duration
+	dormantInventoryRefreshInterval time.Duration
+	metricsAggregateInterval        time.Duration
+	throttledAppsSnapshotInterval   time.Duration
+	dormantPeriod                   time.Duration
+
+	// inventoryRefreshes counts the inventory refreshes that read the topo (leader only); tests use it to observe the pacing.
+	inventoryRefreshes atomic.Int64
 
 	configSettings   *config.ConfigurationSettings
 	env              tabletenv.Env
@@ -181,7 +193,14 @@ type Throttler struct {
 	heartbeatWriter  heartbeat.HeartbeatWriter
 	overrideTmClient tmclient.TabletManagerClient
 
-	recentCheckRateLimiter *timer.RateLimiter
+	// recentCheckRateLimiter is nil until the first Operate. Enable marks the throttler enabled before Operate
+	// creates it, so a check can run while it is nil.
+	recentCheckRateLimiter atomic.Pointer[timer.RateLimiter]
+	// operateDone is closed once the last Operate started has exited. Disable doesn't wait for Operate to exit, so a
+	// Disable and an Enable in quick succession start an Operate while the previous one still runs. The new one waits
+	// for this before it starts its loop: the loops share the throttler's channels and inventory, and the previous
+	// one's cleanup clears inventory.TabletMetrics, a plain map, which the new one writes to.
+	operateDone            atomic.Pointer[chan struct{}]
 	recentCheckDormantDiff int64
 	recentCheckDiff        int64
 
@@ -189,8 +208,8 @@ type Throttler struct {
 
 	throttleMetricChan  chan *base.ThrottleMetric
 	clusterProbesChan   chan *base.ClusterProbes
-	throttlerConfigChan chan *topodatapb.ThrottlerConfig
-	serialFuncChan      chan func() // Used by unit tests to inject non-racy behavior
+	throttlerConfigChan chan struct{} // Tells Operate to apply pendingThrottlerConfig
+	serialFuncChan      chan func()   // Used by unit tests to inject non-racy behavior
 
 	inventory *base.Inventory
 
@@ -209,6 +228,12 @@ type Throttler struct {
 	cancelOpenContext   context.CancelFunc
 	cancelEnableContext context.CancelFunc
 	throttledAppsMutex  sync.Mutex
+
+	// pendingThrottlerConfig is the latest config that WatchSrvKeyspaceCallback left for Operate to apply while
+	// the throttler is enabled. Enable gives each Operate a throttlerConfigChan of its own, so that an Operate
+	// whose throttler was disabled can't take the signal meant for the next one. Outside tests, initMutex
+	// protects both fields.
+	pendingThrottlerConfig *topodatapb.ThrottlerConfig
 
 	readSelfThrottleMetrics func(context.Context, tmclient.TabletManagerClient) base.ThrottleMetrics // overwritten by unit test
 }
@@ -254,7 +279,6 @@ func NewThrottler(env tabletenv.Env, srvTopoServer srvtopo.Server, ts *topo.Serv
 
 	throttler.throttleMetricChan = make(chan *base.ThrottleMetric)
 	throttler.clusterProbesChan = make(chan *base.ClusterProbes)
-	throttler.throttlerConfigChan = make(chan *topodatapb.ThrottlerConfig)
 	throttler.serialFuncChan = make(chan func())
 	throttler.inventory = base.NewInventory()
 
@@ -272,6 +296,7 @@ func NewThrottler(env tabletenv.Env, srvTopoServer srvtopo.Server, ts *topo.Serv
 	throttler.activeCollectInterval = activeCollectInterval
 	throttler.dormantCollectInterval = dormantCollectInterval
 	throttler.inventoryRefreshInterval = inventoryRefreshInterval
+	throttler.dormantInventoryRefreshInterval = dormantInventoryRefreshInterval
 	throttler.metricsAggregateInterval = metricsAggregateInterval
 	throttler.throttledAppsSnapshotInterval = throttledAppsSnapshotInterval
 	throttler.dormantPeriod = dormantPeriod
@@ -397,7 +422,13 @@ func (throttler *Throttler) normalizeThrottlerConfig(throttlerConfig *topodatapb
 	return throttlerConfig
 }
 
-func (throttler *Throttler) WatchSrvKeyspaceCallback(srvks *topodatapb.SrvKeyspace, err error) bool {
+// WatchSrvKeyspaceCallback applies a SrvKeyspace change. ctx is the context of the Open that started the listener,
+// which Close cancels. Once it is cancelled, the callback returns false without applying the change, and a change
+// that it passed on to the Operate loop, which hasn't received it yet, is dropped.
+func (throttler *Throttler) WatchSrvKeyspaceCallback(ctx context.Context, srvks *topodatapb.SrvKeyspace, err error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	if err != nil {
 		if !topo.IsErrType(err, topo.Interrupted) && !errors.Is(err, context.Canceled) {
 			log.Errorf("WatchSrvKeyspaceCallback error: %v", err)
@@ -406,20 +437,47 @@ func (throttler *Throttler) WatchSrvKeyspaceCallback(srvks *topodatapb.SrvKeyspa
 	}
 	throttlerConfig := throttler.normalizeThrottlerConfig(srvks.ThrottlerConfig)
 
+	// Outside tests, the throttler is only enabled and disabled while initMutex is held, so it stays as it is
+	// until we're done.
+	throttler.initMutex.Lock()
+	defer throttler.initMutex.Unlock()
 	if throttler.IsEnabled() {
 		// Throttler is enabled and we should apply the config change
 		// through Operate() or else we get into race conditions.
-		go func() {
-			throttler.throttlerConfigChan <- throttlerConfig
-		}()
+		// slack-22.0 backport note: vitessio#21899 (applied just before this commit) replaced the per-change goroutine
+		// with pendingThrottlerConfig plus a non-blocking signal on the Operate's own channel, so there is no send
+		// left to cancel here; Close drops pendingThrottlerConfig instead, which is what this commit's select on
+		// ctx.Done achieved upstream.
+		throttler.pendingThrottlerConfig = throttlerConfig
+		select {
+		case throttler.throttlerConfigChan <- struct{}{}:
+		default:
+			// Operate has yet to apply the previous config, and will apply this one instead.
+		}
 	} else {
-		throttler.initMutex.Lock()
-		defer throttler.initMutex.Unlock()
 		// Throttler is not enabled, we should apply directly.
 		throttler.applyThrottlerConfig(context.Background(), throttlerConfig)
 	}
 
 	return true
+}
+
+// applyInventoryThresholds derives the inventory default threshold of every metric, including the legacy
+// single threshold and custom query, and converges them with the throttler config. It runs on every inventory
+// refresh and whenever a config is applied, so a threshold change takes effect at once rather than at the next
+// refresh, which a dormant throttler paces at dormantInventoryRefreshInterval.
+func (throttler *Throttler) applyInventoryThresholds() {
+	metricNameUsedAsDefault := throttler.metricNameUsedAsDefault()
+	metricsThreshold := throttler.GetMetricsThreshold()
+	for metricName, selfMetric := range base.RegisteredSelfMetrics {
+		threshold := selfMetric.DefaultThreshold()
+		if (metricName == metricNameUsedAsDefault || metricName == base.DefaultMetricName) && metricsThreshold != 0 {
+			// backwards compatibility to v20:
+			threshold = metricsThreshold
+		}
+		throttler.metricThresholds.Set(inventoryPrefix+metricName.String(), threshold, cache.DefaultExpiration)
+	}
+	throttler.convergeMetricThresholds()
 }
 
 // convergeMetricThresholds looks at metric thresholds as defined by:
@@ -507,12 +565,33 @@ func (throttler *Throttler) applyThrottlerConfig(ctx context.Context, throttlerC
 				throttler.metricThresholds.Delete(throttlerConfigPrefix + metricName.String())
 			}
 		}
-		throttler.convergeMetricThresholds()
+		// Also re-derive the inventory defaults from the legacy threshold and custom query stored above, so the
+		// change is effective now and does not wait for the next inventory refresh.
+		throttler.applyInventoryThresholds()
 	}
+	// The throttler is enabled or disabled before the next config is applied, so that it ends up as the latest
+	// config says. Neither Enable nor Disable waits for Operate, which calls them when it applies a config.
 	if throttlerConfig.Enabled {
-		go throttler.Enable()
+		throttler.Enable()
 	} else {
-		go throttler.Disable()
+		throttler.Disable()
+	}
+}
+
+// applyPendingThrottlerConfig applies the config that WatchSrvKeyspaceCallback left for Operate, if any.
+// ctx is the context of the Operate that calls it.
+func (throttler *Throttler) applyPendingThrottlerConfig(ctx context.Context) {
+	throttler.initMutex.Lock()
+	defer throttler.initMutex.Unlock()
+
+	if ctx.Err() != nil {
+		// The throttler was disabled since this Operate started, by Close or by a newer config. If it's
+		// enabled again, the next Operate gets the configs that arrive from then on.
+		return
+	}
+	if throttlerConfig := throttler.pendingThrottlerConfig; throttlerConfig != nil {
+		throttler.pendingThrottlerConfig = nil
+		throttler.applyThrottlerConfig(ctx, throttlerConfig)
 	}
 }
 
@@ -541,11 +620,19 @@ func (throttler *Throttler) IsRunning() bool {
 // Enable activates the throttler probes; when enabled, the throttler responds to check queries based on
 // the collected metrics.
 // The function returns a WaitGroup that can be used to wait for the throttler to be fully disabled, ie when
-// the Operate() goroutine function terminates and caches are invalidated.
+// the Operate() goroutine function terminates and caches are invalidated. It returns nil if the throttler is
+// closed or already enabled.
 func (throttler *Throttler) Enable() *sync.WaitGroup {
 	throttler.enableMutex.Lock()
 	defer throttler.enableMutex.Unlock()
 
+	// This check must stay under enableMutex: Close marks the throttler closed before it takes enableMutex to
+	// disable it, so either we see the throttler closed here, or that Disable undoes what we do.
+	if !throttler.IsOpen() {
+		// Close disables the throttler, which applies the config again on the next Open.
+		log.Info("Throttler: not enabling, since the throttler is closed")
+		return nil
+	}
 	if wasEnabled := throttler.isEnabled.Swap(true); wasEnabled {
 		log.Infof("Throttler: already enabled")
 		return nil
@@ -555,6 +642,7 @@ func (throttler *Throttler) Enable() *sync.WaitGroup {
 	wg := &sync.WaitGroup{}
 	var ctx context.Context
 	ctx, throttler.cancelEnableContext = context.WithCancel(context.Background())
+	throttler.throttlerConfigChan = make(chan struct{}, 1)
 	throttler.check.SelfChecks(ctx)
 	throttler.Operate(ctx, wg)
 
@@ -609,11 +697,20 @@ func (throttler *Throttler) retryReadAndApplyThrottlerConfig(ctx context.Context
 			// while applying the changes.
 			throttler.initMutex.Lock()
 			defer throttler.initMutex.Unlock()
+			if ctx.Err() != nil {
+				// The throttler was closed while we read the config. The next Open reads it again.
+				log.Info("Throttler.retryReadAndApplyThrottlerConfig(): throttler was closed, not applying the config")
+				return
+			}
 			throttler.applyThrottlerConfig(ctx, throttlerConfig) // may issue an Enable
 			go watchSrvKeyspaceOnce.Do(func() {
 				// We start watching SrvKeyspace only after we know it's been created. Now is that time!
-				// We watch using the given ctx, which is cancelled when the throttler is Close()d.
-				throttler.srvTopoServer.WatchSrvKeyspace(ctx, throttler.tabletAlias.Cell, throttler.keyspace, throttler.WatchSrvKeyspaceCallback)
+				// We watch using the given ctx, which is cancelled when the throttler is Close()d. srvtopo
+				// drops a listener that returns false for a change, so this one stops at the first change
+				// after ctx is cancelled, without applying it; the next Open starts its own.
+				throttler.srvTopoServer.WatchSrvKeyspace(ctx, throttler.tabletAlias.Cell, throttler.keyspace, func(srvks *topodatapb.SrvKeyspace, err error) bool {
+					return throttler.WatchSrvKeyspaceCallback(ctx, srvks, err)
+				})
 			})
 			return
 		}
@@ -667,6 +764,9 @@ func (throttler *Throttler) Close() {
 	}
 	throttler.Disable()
 	throttler.isLeader.Store(false)
+	// A change that the SrvKeyspace listener left for the Operate loop must not be applied by the Operate of a
+	// later Enable, after the next Open has applied the current config (vitessio#21900). initMutex is held here.
+	throttler.pendingThrottlerConfig = nil
 
 	// The below " != nil " checks are relevant to unit tests, where perhaps not all
 	// fields are supplied.
@@ -741,23 +841,28 @@ func (throttler *Throttler) ThrottledApps() (result []base.AppThrottle) {
 // Instead of measuring actual time, we use the fact recentCheckRateLimiter ticks every second, and take
 // a logical diff, counting the number of ticks since the last check. This is a good enough approximation.
 func (throttler *Throttler) isDormant() bool {
-	if throttler.recentCheckRateLimiter == nil {
+	rateLimiter := throttler.recentCheckRateLimiter.Load()
+	if rateLimiter == nil {
 		return false
 	}
-	return throttler.recentCheckRateLimiter.Diff() > throttler.recentCheckDormantDiff
+	return rateLimiter.Diff() > throttler.recentCheckDormantDiff
 }
 
 // recentlyChecked returns true when this throttler was checked "just now" (whereabouts of once second or two)
 func (throttler *Throttler) recentlyChecked() bool {
-	if throttler.recentCheckRateLimiter == nil {
+	rateLimiter := throttler.recentCheckRateLimiter.Load()
+	if rateLimiter == nil {
 		return false
 	}
-	return throttler.recentCheckRateLimiter.Diff() <= throttler.recentCheckDiff
+	return rateLimiter.Diff() <= throttler.recentCheckDiff
 }
 
 // Operate is the main entry point for the throttler operation and logic. It will
 // run the probes, collect metrics, refresh inventory, etc.
 func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
+	// Enable makes a channel for each Operate. This one keeps to its own, so that once its throttler is disabled,
+	// it can't take a signal meant for the next Operate.
+	throttlerConfigChan := throttler.throttlerConfigChan
 	tickers := [](*timer.SuspendableTicker){}
 	addTicker := func(d time.Duration) *timer.SuspendableTicker {
 		t := timer.NewSuspendableTicker(d, false)
@@ -771,14 +876,24 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 	metricsAggregateTicker := addTicker(throttler.metricsAggregateInterval)
 	throttledAppsTicker := addTicker(throttler.throttledAppsSnapshotInterval)
 	primaryStimulatorRateLimiter := timer.NewRateLimiter(throttler.dormantPeriod)
-	throttler.recentCheckRateLimiter = timer.NewRateLimiter(recentCheckRateLimiterInterval)
+	recentCheckRateLimiter := timer.NewRateLimiter(recentCheckRateLimiterInterval)
+	throttler.recentCheckRateLimiter.Store(recentCheckRateLimiter)
+	done := make(chan struct{})
+	previousDone := throttler.operateDone.Swap(&done)
 
 	wg.Add(1)
 	go func() {
 		defer wg.Done() // Called last, once all tickers are stopped.
-
+		defer close(done)
+		if previousDone != nil {
+			// Whoever starts an Operate cancels the previous one first, so it exits promptly. This goroutine holds no
+			// lock, so the previous Operate can still take initMutex on its way out. The wait ignores ctx: if this
+			// Operate stopped waiting once cancelled, the next one would run its loop while the previous one still runs.
+			<-*previousDone
+		}
 		defer func() {
-			throttler.recentCheckRateLimiter.Stop()
+			// Stop this Operate's rate limiter, not the field's, which a later Enable may have replaced.
+			recentCheckRateLimiter.Stop()
 			primaryStimulatorRateLimiter.Stop()
 			throttler.aggregatedMetrics.Flush()
 			throttler.recentApps.Flush()
@@ -801,6 +916,12 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 			defer tmClient.Close()
 		}
 
+		// The inventory refresh follows dormancy like metric collection does: every inventoryRefreshInterval while
+		// checks arrive, every dormantInventoryRefreshInterval while dormant. lastInventoryRefresh paces the dormant
+		// case; a zero value forces the next tick to refresh, which the transitions below use.
+		var lastInventoryRefresh time.Time
+		wasDormant := false
+
 		for {
 			select {
 			case <-ctx.Done():
@@ -821,10 +942,16 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 					}
 					if !shouldBeLeader && isLeader {
 						log.Infof("Throttler: transition out of leadership")
+						// Drop the shard probes now rather than at the next dormant-paced refresh: a demoted dormant
+						// primary would otherwise keep probing its former replicas for up to dormantInventoryRefreshInterval.
+						lastInventoryRefresh = time.Time{}
+						go inventoryRefreshTicker.TickNow()
 					}
 
 					if transitionedIntoLeader {
-						// transitioned into leadership, let's speed up the next 'refresh' and 'collect' ticks
+						// transitioned into leadership, let's speed up the next 'refresh' and 'collect' ticks.
+						// A new leader is usually dormant; the zero timestamp makes the forced tick refresh anyway.
+						lastInventoryRefresh = time.Time{}
 						go inventoryRefreshTicker.TickNow()
 						throttler.requestHeartbeats()
 					}
@@ -834,9 +961,15 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 					// frequent
 					// Always collect self metrics:
 					throttler.collectSelfMetrics(ctx, tmClient)
-					if !throttler.isDormant() {
+					dormant := throttler.isDormant()
+					if !dormant {
 						throttler.collectShardMetrics(ctx, tmClient)
 					}
+					if wasDormant && !dormant {
+						// Checks resumed after a quiet period: refresh the inventory now, not at the dormant pace.
+						go inventoryRefreshTicker.TickNow()
+					}
+					wasDormant = dormant
 					//
 					if throttler.recentlyChecked() {
 						if !throttler.isLeader.Load() {
@@ -875,7 +1008,15 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 			case <-inventoryRefreshTicker.C:
 				// sparse
 				if throttler.IsOpen() {
-					throttler.refreshInventory(ctx)
+					// The dormant gate is evaluated on inventoryRefreshInterval ticks, which keep their own schedule,
+					// so the elapsed time at the tick a dormantInventoryRefreshInterval after the last refresh can
+					// fall a hair short of it and the refresh would slip a whole tick. Half a tick of slack keeps
+					// the dormant pace at the interval rather than at the interval plus one tick.
+					dormantPaceDue := time.Since(lastInventoryRefresh) >= throttler.dormantInventoryRefreshInterval-throttler.inventoryRefreshInterval/2
+					if !throttler.isDormant() || dormantPaceDue {
+						lastInventoryRefresh = time.Now()
+						throttler.refreshInventory(ctx)
+					}
 				}
 			case probes := <-throttler.clusterProbesChan:
 				// incoming structural update, sparse, as result of refreshInventory()
@@ -888,8 +1029,8 @@ func (throttler *Throttler) Operate(ctx context.Context, wg *sync.WaitGroup) {
 				if throttler.IsOpen() {
 					go throttler.expireThrottledApps()
 				}
-			case throttlerConfig := <-throttler.throttlerConfigChan:
-				throttler.applyThrottlerConfig(ctx, throttlerConfig)
+			case <-throttlerConfigChan:
+				throttler.applyPendingThrottlerConfig(ctx)
 			case f := <-throttler.serialFuncChan:
 				// Used in unit testing to serialize operations and avoid race conditions
 				f()
@@ -1095,17 +1236,7 @@ func (throttler *Throttler) refreshInventory(ctx context.Context) error {
 		}
 	}
 
-	metricNameUsedAsDefault := throttler.metricNameUsedAsDefault()
-	metricsThreshold := throttler.GetMetricsThreshold()
-	for metricName, selfMetric := range base.RegisteredSelfMetrics {
-		threshold := selfMetric.DefaultThreshold()
-		if (metricName == metricNameUsedAsDefault || metricName == base.DefaultMetricName) && metricsThreshold != 0 {
-			// backwards compatibility to v20:
-			threshold = metricsThreshold
-		}
-		throttler.metricThresholds.Set(inventoryPrefix+metricName.String(), threshold, cache.DefaultExpiration)
-	}
-	throttler.convergeMetricThresholds()
+	throttler.applyInventoryThresholds()
 
 	var clusterSettingsCopy = throttler.configSettings.MySQLStore
 	// config may dynamically change, but internal structure (config.Settings().MySQLStore.Clusters in our case)
@@ -1127,6 +1258,9 @@ func (throttler *Throttler) refreshInventory(ctx context.Context) error {
 			return attemptWriteProbes(clusterProbes)
 			// not the leader (primary tablet)? Then no more work for us.
 		}
+		// Only the leader reads the topo below; a replica's refresh is just the self probe, so it is not counted.
+		throttler.inventoryRefreshes.Add(1)
+		statsThrottlerInventoryRefreshes.Add(1)
 		// The primary tablet is also in charge of collecting the shard's metrics
 		ctx, cancel := context.WithTimeout(ctx, inventoryRefreshInterval)
 		defer cancel()
@@ -1538,7 +1672,9 @@ func (throttler *Throttler) checkScope(ctx context.Context, appName string, scop
 
 	if shouldRequestHeartbeats {
 		throttler.requestHeartbeats()
-		throttler.recentCheckRateLimiter.DoEmpty()
+		if rateLimiter := throttler.recentCheckRateLimiter.Load(); rateLimiter != nil {
+			rateLimiter.DoEmpty()
+		}
 		// This check was made by someone other than the throttler itself, i.e. this came from online-ddl or vreplication or other.
 		// We mark the fact that someone just made a check. If this is a REPLICA or RDONLY tables, this will be reported back
 		// to the PRIMARY so that it knows it must renew the heartbeat lease.
