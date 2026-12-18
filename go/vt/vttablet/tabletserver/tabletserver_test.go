@@ -1865,6 +1865,39 @@ func TestHandleExecTabletError(t *testing.T) {
 	}
 }
 
+func TestConvertAndLogResourceExhaustedIncludesCallerID(t *testing.T) {
+	ctx := callerid.NewContext(t.Context(), nil, &querypb.VTGateCallerID{Username: "test-caller"})
+	cfg := tabletenv.NewDefaultConfig()
+	srvTopoCounts := stats.NewCountersWithSingleLabel("", "Resilient srvtopo server operations", "type")
+	tsv := NewTabletServer(ctx, vtenv.NewTestEnv(), "TabletServerTest", cfg, memorytopo.NewServer(ctx, ""), &topodatapb.TabletAlias{}, srvTopoCounts)
+
+	err := tsv.convertAndLogError(ctx, "select 1", nil, vterrors.Errorf(vtrpcpb.Code_RESOURCE_EXHAUSTED, "pool exhausted"), nil)
+
+	require.ErrorContains(t, err, "pool exhausted (CallerID: test-caller)")
+	assert.Equal(t, vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.Code(err))
+}
+
+func TestConvertAndLogResourceExhaustedPreservesPrebuiltError(t *testing.T) {
+	ctx := t.Context()
+	cfg := tabletenv.NewDefaultConfig()
+	srvTopoCounts := stats.NewCountersWithSingleLabel("", "Resilient srvtopo server operations", "type")
+	tsv := NewTabletServer(ctx, vtenv.NewTestEnv(), "TabletServerTest", cfg, memorytopo.NewServer(ctx, ""), &topodatapb.TabletAlias{}, srvTopoCounts)
+
+	for _, shedErr := range []error{errLoadShed, errDMLLoadShed} {
+		t.Run(shedErr.Error(), func(t *testing.T) {
+			err := tsv.convertAndLogError(
+				ctx,
+				"select * from sensitive_table where id = :id",
+				map[string]*querypb.BindVariable{"id": sqltypes.Int64BindVariable(1)},
+				shedErr,
+				nil,
+			)
+
+			require.Same(t, shedErr, err)
+		})
+	}
+}
+
 func TestTerseErrors(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
