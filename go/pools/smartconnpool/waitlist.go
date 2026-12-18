@@ -34,6 +34,7 @@ type PoolConfig interface {
 type waitlistStatsExporter interface {
 	Name() string
 	NewCounterFunc(name, help string, f func() int64) *stats.CounterFunc
+	NewCountersFuncWithMultiLabels(name, help string, labels []string, sample func() map[string]int64) *stats.CountersFuncWithMultiLabels
 	NewGaugesFuncWithMultiLabels(name, help string, labels []string, sample func() map[string]int64) *stats.GaugesFuncWithMultiLabels
 	NewHistogram(name, help string, cutoffs []int64) *stats.Histogram
 }
@@ -85,7 +86,7 @@ type waitlist[C Connection] struct {
 // The returned connection may _not_ have the requested Setting. This function can
 // also return a `nil` connection even if our context has expired, if the pool has
 // forced an expiration of all waiters in the waitlist.
-func (wl *waitlist[C]) waitForConn(ctx context.Context, setting *Setting, closeChan <-chan struct{}, maxWaiters uint, dryRun bool) (*Pooled[C], error) {
+func (wl *waitlist[C]) waitForConn(ctx context.Context, setting *Setting, closeChan <-chan struct{}, maxWaiters uint, priority int, dryRun bool) (*Pooled[C], error) {
 	elem := wl.nodes.Get().(*list.Element[waiter[C]])
 	defer wl.nodes.Put(elem)
 
@@ -137,7 +138,7 @@ func (wl *waitlist[C]) waitForConn(ctx context.Context, setting *Setting, closeC
 		wl.list.PushBackValue(elem)
 	} else {
 		var newlyDropped []*list.Element[waiter[C]]
-		request, newlyDropped = wl.snake.Enqueue(elem)
+		request, newlyDropped = wl.snake.Enqueue(elem, priority)
 		dropped = append(dropped, newlyDropped...)
 	}
 	wl.mu.Unlock()
@@ -367,22 +368,22 @@ func (wl *waitlist[C]) transitionLocked() []*list.Element[waiter[C]] {
 		defer wl.transitioning.Store(false)
 	}
 
+	wl.activeMode = desiredMode
 	var dropped []*list.Element[waiter[C]]
 	switch {
-	case wl.activeMode == loadshed.ModeOff && desiredMode != loadshed.ModeOff:
+	case movesQueues && desiredMode != loadshed.ModeOff:
 		for elem := wl.list.Front(); elem != nil; {
 			next := elem.Next()
 			wl.list.Remove(elem)
-			_, newlyDropped := wl.snake.EnqueueExisting(elem)
+			_, newlyDropped := wl.snake.EnqueueExisting(elem, loadshed.PriorityUndroppable)
 			dropped = append(dropped, newlyDropped...)
 			elem = next
 		}
-	case wl.activeMode != loadshed.ModeOff && desiredMode == loadshed.ModeOff:
+	case movesQueues:
 		for _, elem := range wl.snake.Drain() {
 			wl.list.PushBackValue(elem)
 		}
 	}
-	wl.activeMode = desiredMode
 	if desiredMode != loadshed.ModeEnabled {
 		wl.waiterCapOn.Store(true)
 	}
@@ -413,6 +414,7 @@ func (wl *waitlist[C]) init(poolName string, config PoolConfig) {
 	}
 	wl.waiterCapOn.Store(activeMode != loadshed.ModeEnabled)
 	wl.list.Init()
+	snakeConfig.Mode = func() loadshed.Mode { return wl.activeMode }
 	wl.snake = loadshed.NewSnake[*list.Element[waiter[C]]](snakeConfig)
 }
 

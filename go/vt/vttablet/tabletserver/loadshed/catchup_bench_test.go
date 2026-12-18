@@ -55,7 +55,7 @@ func BenchmarkCoDelFirstEnqueueAfterIdle(b *testing.B) {
 				q.dropNextNs = 160 * int64(time.Millisecond)
 				clock.advance(idle.Nanoseconds())
 				b.StartTimer()
-				testEnqueue(q, true)
+				testEnqueue(q, 1)
 			}
 		})
 	}

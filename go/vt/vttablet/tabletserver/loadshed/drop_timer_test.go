@@ -52,7 +52,7 @@ func TestSnakeDropTimerReArmsAfterEarlyFire(t *testing.T) {
 			s.clockFunc = clock.nowFunc
 
 			// Burst 1 arms the timer for 100ms.
-			s.Enqueue(0)
+			s.Enqueue(0, 1)
 			require.True(t, s.dropTimerArmed)
 			require.Equal(t, 100*ms, s.dropTimerExpectedNs)
 			clock.now = 40 * ms
@@ -61,7 +61,7 @@ func TestSnakeDropTimerReArmsAfterEarlyFire(t *testing.T) {
 			// Burst 2 re-seeds dropNextNs to 160ms; the armed timer keeps 100ms.
 			clock.now = 60 * ms
 			for i := 1; i <= waiters; i++ {
-				s.Enqueue(i)
+				s.Enqueue(i, 1)
 			}
 			queued := waiters
 			if !tc.dropping {

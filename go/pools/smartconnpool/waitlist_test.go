@@ -22,6 +22,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -58,24 +59,34 @@ func (e *fakeWaitlistStatsExporter) NewCounterFunc(string, string, func() int64)
 	return nil
 }
 
+func (e *fakeWaitlistStatsExporter) NewCountersFuncWithMultiLabels(_ string, help string, labels []string, sample func() map[string]int64) *stats.CountersFuncWithMultiLabels {
+	return stats.NewCountersFuncWithMultiLabels("", help, labels, sample)
+}
+
 func (e *fakeWaitlistStatsExporter) NewHistogram(_ string, help string, cutoffs []int64) *stats.Histogram {
 	return stats.NewHistogram("", help, cutoffs)
 }
 
 type testPoolConfig struct {
-	minDropDelay time.Duration
+	minDropDelay    time.Duration
+	initialInterval time.Duration
+	mode            func() loadshed.Mode
 }
 
 func (c testPoolConfig) LoadshedConfig(string) loadshed.SnakeConfig {
+	mode := c.mode
+	if mode == nil {
+		mode = func() loadshed.Mode { return loadshed.ModeEnabled }
+	}
 	minDropDelay := c.minDropDelay
 	if minDropDelay == 0 {
 		minDropDelay = time.Millisecond
 	}
 	return loadshed.SnakeConfig{
-		Mode: func() loadshed.Mode { return loadshed.ModeEnabled },
+		Mode: mode,
 		CoDel: loadshed.CoDelConfig{
 			IntervalNs:        func() int64 { return time.Millisecond.Nanoseconds() },
-			InitialIntervalNs: func() int64 { return time.Millisecond.Nanoseconds() },
+			InitialIntervalNs: func() int64 { return c.initialInterval.Nanoseconds() },
 			TargetNs:          func() int64 { return time.Millisecond.Nanoseconds() },
 			InitialTargetNs:   func() int64 { return time.Millisecond.Nanoseconds() },
 			Exponent:          func() float64 { return 1 },
@@ -112,7 +123,7 @@ func (c *mutableTestPoolConfig) setMode(mode loadshed.Mode) {
 
 func enqueueSnakeWaiter(wl *waitlist[*TestConn], value waiter[*TestConn]) *list.Element[waiter[*TestConn]] {
 	elem := &list.Element[waiter[*TestConn]]{Value: value}
-	wl.snake.EnqueueExisting(elem)
+	wl.snake.Enqueue(elem, loadshed.PriorityUndroppable)
 	return elem
 }
 
@@ -129,7 +140,7 @@ func TestWaitlistPoolCloseWithMultipleWaiters(t *testing.T) {
 
 	for range waiterCount {
 		go func() {
-			_, err := wait.waitForConn(ctx, nil, poolClose, 0, false)
+			_, err := wait.waitForConn(ctx, nil, poolClose, 0, 0, false)
 
 			if err != nil {
 				expireCount.Add(1)
@@ -152,7 +163,7 @@ func TestWaitlistOffUsesLegacyQueue(t *testing.T) {
 	poolClose := make(chan struct{})
 	errs := make(chan error, 1)
 	go func() {
-		_, err := wl.waitForConn(t.Context(), nil, poolClose, 0, false)
+		_, err := wl.waitForConn(t.Context(), nil, poolClose, 0, 0, false)
 		errs <- err
 	}()
 
@@ -176,7 +187,7 @@ func TestWaitlistWaiterCap(t *testing.T) {
 	errs := make(chan error, maxWaiters)
 	for i := 1; i <= maxWaiters; i++ {
 		go func() {
-			_, err := wl.waitForConn(t.Context(), nil, poolClose, maxWaiters, false)
+			_, err := wl.waitForConn(t.Context(), nil, poolClose, maxWaiters, 0, false)
 			errs <- err
 		}()
 
@@ -185,7 +196,7 @@ func TestWaitlistWaiterCap(t *testing.T) {
 		}, 30*time.Second, 5*time.Millisecond)
 	}
 
-	_, err := wl.waitForConn(t.Context(), nil, poolClose, maxWaiters, false)
+	_, err := wl.waitForConn(t.Context(), nil, poolClose, maxWaiters, 0, false)
 	assert.ErrorIs(t, err, ErrPoolWaiterCapReached)
 	assert.Equal(t, maxWaiters, wl.numWaiting())
 
@@ -215,7 +226,7 @@ func TestWaitlistWaiterCapDisabledWhenSnakeEnabled(t *testing.T) {
 
 	errs := make(chan error, waiters)
 	go func() {
-		_, err := wl.waitForConn(ctx, nil, make(chan struct{}), maxWaiters, false)
+		_, err := wl.waitForConn(ctx, nil, make(chan struct{}), maxWaiters, loadshed.PriorityUndroppable, false)
 		errs <- err
 	}()
 	require.Eventually(t, func() bool {
@@ -224,7 +235,7 @@ func TestWaitlistWaiterCapDisabledWhenSnakeEnabled(t *testing.T) {
 
 	config.setMode(loadshed.ModeEnabled)
 	go func() {
-		_, err := wl.waitForConn(ctx, nil, make(chan struct{}), maxWaiters, false)
+		_, err := wl.waitForConn(ctx, nil, make(chan struct{}), maxWaiters, loadshed.PriorityUndroppable, false)
 		errs <- err
 	}()
 
@@ -234,7 +245,7 @@ func TestWaitlistWaiterCapDisabledWhenSnakeEnabled(t *testing.T) {
 	assert.Zero(t, capReachedCount.Load())
 
 	config.setMode(loadshed.ModeShadow)
-	_, err := wl.waitForConn(ctx, nil, make(chan struct{}), maxWaiters, false)
+	_, err := wl.waitForConn(ctx, nil, make(chan struct{}), maxWaiters, loadshed.PriorityUndroppable, false)
 	assert.ErrorIs(t, err, ErrPoolWaiterCapReached)
 	assert.Equal(t, int32(1), capReachedCount.Load())
 
@@ -259,7 +270,7 @@ func TestWaitlistWaiterCapDisabledWhenSnakeStartsEnabled(t *testing.T) {
 	errs := make(chan error, waiters)
 	for range waiters {
 		go func() {
-			_, err := wl.waitForConn(ctx, nil, make(chan struct{}), maxWaiters, false)
+			_, err := wl.waitForConn(ctx, nil, make(chan struct{}), maxWaiters, loadshed.PriorityUndroppable, false)
 			errs <- err
 		}()
 	}
@@ -321,7 +332,7 @@ func TestWaitlistActiveModeMetric(t *testing.T) {
 				assert.Zero(t, wl.numWaiting())
 				ctx, cancel := context.WithCancel(t.Context())
 				cancel()
-				_, err := wl.waitForConn(ctx, nil, make(chan struct{}), 0, false)
+				_, err := wl.waitForConn(ctx, nil, make(chan struct{}), 0, loadshed.PriorityUndroppable, false)
 				require.ErrorIs(t, err, context.Canceled)
 				assertModes(mode, mode)
 				actual = mode
@@ -464,7 +475,7 @@ func TestWaitlistShedsQueuedRequests(t *testing.T) {
 	}
 	for range 6 {
 		go func() {
-			_, err := wl.waitForConn(t.Context(), nil, poolClose, 0, false)
+			_, err := wl.waitForConn(t.Context(), nil, poolClose, 0, 100, false)
 			errs <- err
 		}()
 	}
@@ -480,6 +491,52 @@ func TestWaitlistShedsQueuedRequests(t *testing.T) {
 	}
 }
 
+func TestWaitlistShedsLowestPrioritiesAndPreservesUndroppable(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		type result struct {
+			priority int
+			err      error
+		}
+
+		wl := waitlist[*TestConn]{}
+		wl.init("ConnPool", testPoolConfig{initialInterval: time.Second})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		results := make(chan result, 7)
+		for _, priority := range []int{0, 20, 40, 60, 70, 80, 100} {
+			go func() {
+				_, err := wl.waitForConn(ctx, nil, make(chan struct{}), 0, priority, false)
+				results <- result{priority: priority, err: err}
+			}()
+		}
+		synctest.Wait()
+		require.Equal(t, 7, wl.numWaiting())
+
+		deadline := time.NewTimer(2 * time.Second)
+		defer deadline.Stop()
+		dropped := make([]int, 0, 2)
+		for range 2 {
+			select {
+			case result := <-results:
+				require.ErrorIs(t, result.err, ErrPoolLoadShed)
+				dropped = append(dropped, result.priority)
+			case <-deadline.C:
+				t.Fatal("timed out waiting for Snake to shed two waiters")
+			}
+		}
+		require.ElementsMatch(t, []int{80, 100}, dropped)
+
+		cancel()
+		synctest.Wait()
+		require.Len(t, results, 5)
+		for range 5 {
+			result := <-results
+			assert.ErrorIs(t, result.err, context.Canceled, "priority %d", result.priority)
+		}
+		assert.Zero(t, wl.numWaiting())
+	})
+}
+
 func TestWaitlistDropTimerAndCancellationRace(t *testing.T) {
 	for range 50 {
 		wl := waitlist[*TestConn]{}
@@ -489,7 +546,7 @@ func TestWaitlistDropTimerAndCancellationRace(t *testing.T) {
 		errs := make(chan error, 8)
 		for range 8 {
 			go func() {
-				_, err := wl.waitForConn(ctx, nil, make(chan struct{}), 0, false)
+				_, err := wl.waitForConn(ctx, nil, make(chan struct{}), 0, 100, false)
 				errs <- err
 			}()
 		}
@@ -527,7 +584,7 @@ func TestWaitlistMovesQueuedRequestsBetweenLegacyAndSnake(t *testing.T) {
 	errs := make(chan error, 3)
 	for range 3 {
 		go func() {
-			_, err := wl.waitForConn(t.Context(), nil, poolClose, 0, false)
+			_, err := wl.waitForConn(t.Context(), nil, poolClose, 0, 0, false)
 			errs <- err
 		}()
 	}
@@ -564,6 +621,47 @@ func TestWaitlistMovesQueuedRequestsBetweenLegacyAndSnake(t *testing.T) {
 	}
 }
 
+func TestWaitlistModeSnapshot(t *testing.T) {
+	for _, timer := range []struct {
+		name string
+		run  func(*waitlist[*TestConn])
+	}{
+		{"drop", (*waitlist[*TestConn]).runDropTimer},
+		{"shadow", (*waitlist[*TestConn]).runShadowTimer},
+	} {
+		t.Run(timer.name, func(t *testing.T) {
+			desired := loadshed.ModeOff
+			reads := 0
+			config := testPoolConfig{mode: func() loadshed.Mode {
+				reads++
+				mode := desired
+				if mode == loadshed.ModeShadow {
+					desired = loadshed.ModeOff
+				}
+				return mode
+			}}
+			wl := waitlist[*TestConn]{}
+			wl.init("ConnPool", config)
+			wl.list.PushBack(waiter[*TestConn]{})
+
+			desired = loadshed.ModeShadow
+			reads = 0
+			timer.run(&wl)
+			assert.Equal(t, 1, reads)
+			assert.Equal(t, loadshed.ModeShadow, wl.activeMode)
+			assert.Equal(t, 1, wl.snake.Len())
+			assert.Zero(t, wl.list.Len())
+
+			reads = 0
+			timer.run(&wl)
+			assert.Equal(t, 1, reads)
+			assert.Equal(t, loadshed.ModeOff, wl.activeMode)
+			assert.Zero(t, wl.snake.Len())
+			assert.Equal(t, 1, wl.list.Len())
+		})
+	}
+}
+
 func TestWaitlistTransitionDoesNotHideWaitersFromConnectionHandoff(t *testing.T) {
 	wl := waitlist[*TestConn]{}
 	wl.init("", nil)
@@ -594,7 +692,7 @@ func TestWaitlistCancellationAcrossQueueTransitions(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			errs := make(chan error, 1)
 			go func() {
-				_, err := wl.waitForConn(ctx, nil, make(chan struct{}), 0, false)
+				_, err := wl.waitForConn(ctx, nil, make(chan struct{}), 0, 0, false)
 				errs <- err
 			}()
 
@@ -625,7 +723,7 @@ func TestWaitlistSnakeCancelVsConnectionHandoff(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		result := make(chan waitResult, 1)
 		go func() {
-			conn, err := wl.waitForConn(ctx, nil, make(chan struct{}), 0, false)
+			conn, err := wl.waitForConn(ctx, nil, make(chan struct{}), 0, 0, false)
 			result <- waitResult{conn: conn, err: err}
 		}()
 
@@ -677,7 +775,7 @@ func TestWaitlistWaiterCapDryRun(t *testing.T) {
 	errs := make(chan error, maxWaiters+1)
 	for i := 1; i <= maxWaiters; i++ {
 		go func() {
-			_, err := wl.waitForConn(t.Context(), nil, poolClose, maxWaiters, true)
+			_, err := wl.waitForConn(t.Context(), nil, poolClose, maxWaiters, 0, true)
 			errs <- err
 		}()
 
@@ -687,7 +785,7 @@ func TestWaitlistWaiterCapDryRun(t *testing.T) {
 	}
 
 	go func() {
-		_, err := wl.waitForConn(t.Context(), nil, poolClose, maxWaiters, true)
+		_, err := wl.waitForConn(t.Context(), nil, poolClose, maxWaiters, 0, true)
 		errs <- err
 	}()
 

@@ -28,14 +28,16 @@ import (
 
 // fakeExporter avoids global metric registration.
 type fakeExporter struct {
-	counters   map[string]func() int64
-	histograms map[string]*stats.Histogram
+	counters      map[string]func() int64
+	histograms    map[string]*stats.Histogram
+	multiCounters map[string]*stats.CountersFuncWithMultiLabels
 }
 
 func newFakeExporter() *fakeExporter {
 	return &fakeExporter{
-		counters:   make(map[string]func() int64),
-		histograms: make(map[string]*stats.Histogram),
+		counters:      make(map[string]func() int64),
+		histograms:    make(map[string]*stats.Histogram),
+		multiCounters: make(map[string]*stats.CountersFuncWithMultiLabels),
 	}
 }
 
@@ -48,6 +50,12 @@ func (e *fakeExporter) NewHistogram(name, help string, cutoffs []int64) *stats.H
 	h := stats.NewHistogram("", help, cutoffs)
 	e.histograms[name] = h
 	return h
+}
+
+func (e *fakeExporter) NewCountersFuncWithMultiLabels(name, help string, labels []string, sample func() map[string]int64) *stats.CountersFuncWithMultiLabels {
+	c := stats.NewCountersFuncWithMultiLabels("", help, labels, sample)
+	e.multiCounters[name] = c
+	return c
 }
 
 func newStatsTestSnake() (*Snake[string], *testClock, *fakeExporter) {
@@ -63,6 +71,40 @@ func newStatsTestSnake() (*Snake[string], *testClock, *fakeExporter) {
 	exporter := newFakeExporter()
 	PublishStats(exporter, "SnakeTest", snake)
 	return snake, clock, exporter
+}
+
+func BenchmarkSnakeEnqueueWithPriorityStats(b *testing.B) {
+	for _, scrape := range []bool{false, true} {
+		name := "without_scrape"
+		if scrape {
+			name = "with_scrape"
+		}
+		b.Run(name, func(b *testing.B) {
+			snake, _, exporter := newStatsTestSnake()
+			if scrape {
+				counter := exporter.multiCounters["SnakeTestQueuedByPriority"]
+				done := make(chan struct{})
+				stopped := make(chan struct{})
+				go func() {
+					defer close(stopped)
+					for {
+						select {
+						case <-done:
+							return
+						default:
+							counter.Counts()
+						}
+					}
+				}()
+				defer func() { close(done); <-stopped }()
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				req, _ := snake.Enqueue("", numPriorityBuckets)
+				snake.Cancel(req)
+			}
+		})
+	}
 }
 
 func TestPublishStatsRegistersIsolatedMetrics(t *testing.T) {
@@ -92,13 +134,13 @@ func TestPublishStatsShedCountTracksDropsNotCancellation(t *testing.T) {
 	snake, clock, exporter := newStatsTestSnake()
 	shedCount := exporter.counters["SnakeTestShedCount"]
 
-	cancelled, _ := snake.Enqueue("cancelled")
+	cancelled, _ := snake.Enqueue("cancelled", 1)
 	removed := snake.Cancel(cancelled)
 	require.True(t, removed)
 	assert.Zero(t, shedCount())
 
 	for range keepDroppableFloor + 2 {
-		snake.Enqueue("")
+		snake.Enqueue("", 1)
 	}
 	clock.advance(20)
 	dropped := snake.LockedDropTimerFired()
@@ -110,8 +152,8 @@ func TestPublishStatsShedCountTracksDropsNotCancellation(t *testing.T) {
 func TestPublishStatsRecordsQueueObservations(t *testing.T) {
 	snake, clock, exporter := newStatsTestSnake()
 
-	snake.EnqueueExisting("existing")
-	snake.Enqueue("droppable")
+	snake.EnqueueExisting("existing", PriorityUndroppable)
+	snake.Enqueue("droppable", 1)
 	clock.advance(25)
 	value, ok, _ := snake.Dequeue()
 
