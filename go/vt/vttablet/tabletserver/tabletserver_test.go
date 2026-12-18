@@ -941,6 +941,73 @@ func TestTabletServerStreamExecute(t *testing.T) {
 	}
 }
 
+func TestTabletServerStreamExecuteLoadShedding(t *testing.T) {
+	cfg := tabletenv.NewDefaultConfig()
+	cfg.OlapReadPool.Size = 1
+	require.NoError(t, cfg.LoadshedOlapRead.SetMode("enabled"))
+	require.NoError(t, cfg.LoadshedOlapRead.SetTarget(time.Millisecond))
+	require.NoError(t, cfg.LoadshedOlapRead.SetIntervalRatio(1))
+
+	db, tsv := setupTabletServerTestCustom(t, context.Background(), cfg, "", vtenv.NewTestEnv())
+	defer db.Close()
+	defer tsv.StopService()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	pool := tsv.qe.streamConns
+	held, err := pool.Get(ctx, nil)
+	require.NoError(t, err)
+	defer func() {
+		if held != nil {
+			held.Recycle()
+		}
+	}()
+
+	const crossDBSQL = "select * from other_db.test_table"
+	db.AddQuery(crossDBSQL, sqltypes.MakeTestResult(sqltypes.MakeTestFields("name", "varbinary"), "row01"))
+	target := &querypb.Target{TabletType: topodatapb.TabletType_PRIMARY}
+	callback := func(*sqltypes.Result) error { return nil }
+	crossDBResult := make(chan error, 1)
+	go func() {
+		crossDBResult <- tsv.StreamExecute(ctx, target, crossDBSQL, nil, 0, 0, nil, callback)
+	}()
+	require.Eventually(t, func() bool {
+		return pool.WaitersQueued() == 1
+	}, time.Second, time.Millisecond, "cross-database stream did not queue")
+
+	localCtx, cancelLocal := context.WithCancel(ctx)
+	defer cancelLocal()
+	// Snake keeps a floor of four droppable waiters.
+	const localStreams = 5
+	localResults := make(chan error, localStreams)
+	options := &querypb.ExecuteOptions{Consolidator: querypb.ExecuteOptions_CONSOLIDATOR_DISABLED}
+	for range localStreams {
+		go func() {
+			localResults <- tsv.StreamExecute(localCtx, target, "select * from test_table", nil, 0, 0, options, callback)
+		}()
+	}
+	select {
+	case err := <-localResults:
+		require.ErrorIs(t, err, errLoadShed)
+		require.Equal(t, vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.Code(err))
+	case <-ctx.Done():
+		t.Fatal("no local stream was shed while the pool was full")
+	}
+	cancelLocal()
+	require.Eventually(t, func() bool {
+		return pool.WaitersQueued() == 1
+	}, time.Second, time.Millisecond, "only the cross-database stream should remain queued")
+
+	held.Recycle()
+	held = nil
+	select {
+	case err := <-crossDBResult:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("cross-database stream did not complete after the connection was released")
+	}
+}
+
 func TestTabletServerStreamExecuteComments(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

@@ -241,7 +241,11 @@ func registerLoadshedFlags(fs *pflag.FlagSet, pool string, cfg *LoadshedConfig, 
 	if cfg.Mode == "" {
 		cfg.Mode = defaultCfg.Mode
 	}
-	fs.Var(&cfg.Mode, "loadshed-"+pool+"-mode", "Load shedding mode for the "+pool+" pool: off, shadow, enabled, or enabled-replicas.")
+	modeHelp := "Load shedding mode for the " + pool + " pool: off, shadow, enabled, or enabled-replicas."
+	if pool == "olap-read" {
+		modeHelp += " When shedding is enabled on a tablet, Snake replaces the stream pool's waiter cap."
+	}
+	fs.Var(&cfg.Mode, "loadshed-"+pool+"-mode", modeHelp)
 	fs.DurationVar(&cfg.Target, "loadshed-"+pool+"-target", defaultCfg.Target, "CoDel target delay for the "+pool+" load shedder.")
 	fs.DurationVar(&cfg.InitialTarget, "loadshed-"+pool+"-initial-target", defaultCfg.InitialTarget, "Initial CoDel target delay for the "+pool+" load shedder. 0 uses its normal target.")
 	fs.Float64Var(&cfg.IntervalRatio, "loadshed-"+pool+"-interval-ratio", defaultCfg.IntervalRatio, "CoDel observation interval for the "+pool+" load shedder, as a multiple of its target.")
@@ -1466,7 +1470,7 @@ var defaultConfig = TabletConfig{
 
 	LoadshedOltpRead:                defaultLoadshedConfig(5 * time.Millisecond),
 	LoadshedOltpReadDefaultPriority: sqlparser.MaxPriorityValue,
-	LoadshedOlapRead:                defaultLoadshedConfig(5 * time.Millisecond),
+	LoadshedOlapRead:                defaultLoadshedConfig(8 * time.Millisecond),
 	LoadshedOlapReadDefaultPriority: sqlparser.MaxPriorityValue,
 	LoadshedTx:                      defaultLoadshedConfig(20 * time.Millisecond),
 	LoadshedTxDefaultPriority:       sqlparser.MaxPriorityValue,
