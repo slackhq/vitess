@@ -139,7 +139,7 @@ func registerTabletEnvFlags(fs *pflag.FlagSet) {
 	fs.Int64Var(&currentConfig.QueryCacheMemory, "queryserver-config-query-cache-memory", defaultConfig.QueryCacheMemory, "query server query cache size in bytes, maximum amount of memory to be used for caching. vttablet analyzes every incoming query and generate a query plan, these plans are being cached in a lru cache. This config controls the capacity of the lru cache.")
 
 	fs.DurationVar(&currentConfig.SchemaReloadInterval, "queryserver-config-schema-reload-time", defaultConfig.SchemaReloadInterval, "query server schema reload time, how often vttablet reloads schemas from underlying MySQL instance. vttablet keeps table schemas in its own memory and periodically refreshes it from MySQL. This config controls the reload time.")
-	fs.DurationVar(&currentConfig.SchemaChangeReloadTimeout, "schema-change-reload-timeout", defaultConfig.SchemaChangeReloadTimeout, "query server schema change reload timeout, this is how long to wait for the signaled schema reload operation to complete before giving up")
+	fs.DurationVar(&currentConfig.SchemaChangeReloadTimeout, "schema-change-reload-timeout", defaultConfig.SchemaChangeReloadTimeout, "query server schema change reload timeout, this is how long to wait for the signaled schema reload operation to complete before giving up. It also bounds, separately, how long a vstream that reads a schema-changing DDL waits for MySQL to commit it before reloading the schema")
 	fs.BoolVar(&currentConfig.SignalWhenSchemaChange, "queryserver-config-schema-change-signal", defaultConfig.SignalWhenSchemaChange, "query server schema signal, will signal connected vtgates that schema has changed whenever this is detected. VTGates will need to have -schema_change_signal enabled for this to work")
 	fs.DurationVar(&currentConfig.Olap.TxTimeout, "queryserver-config-olap-transaction-timeout", defaultConfig.Olap.TxTimeout, "query server transaction timeout (in seconds), after which a transaction in an OLAP session will be killed")
 	fs.DurationVar(&currentConfig.Oltp.QueryTimeout, "queryserver-config-query-timeout", defaultConfig.Oltp.QueryTimeout, "query server query timeout, this is the query timeout in vttablet side. If a query takes more than this timeout, it will be killed.")
@@ -234,6 +234,7 @@ func registerTabletEnvFlags(fs *pflag.FlagSet) {
 	registerLoadshedFlags(fs, "olap-read", &currentConfig.LoadshedOlapRead, defaultConfig.LoadshedOlapRead)
 	fs.IntVar(&currentConfig.LoadshedOlapReadDefaultPriority, "loadshed-olap-read-default-priority", defaultConfig.LoadshedOlapReadDefaultPriority, "Default priority assigned to OLAP reads that lack priority information.")
 	registerLoadshedFlags(fs, "tx", &currentConfig.LoadshedTx, defaultConfig.LoadshedTx)
+	fs.IntVar(&currentConfig.LoadshedTxDefaultPriority, "loadshed-tx-default-priority", defaultConfig.LoadshedTxDefaultPriority, "Default priority assigned to transactions and reserved connections that lack priority information. Independent of --tx-throttler-default-priority.")
 }
 
 func registerLoadshedFlags(fs *pflag.FlagSet, pool string, cfg *LoadshedConfig, defaultCfg LoadshedConfig) {
@@ -422,6 +423,7 @@ type TabletConfig struct {
 	LoadshedOlapRead                LoadshedConfig `json:"-"`
 	LoadshedOlapReadDefaultPriority int            `json:"-"`
 	LoadshedTx                      LoadshedConfig `json:"-"`
+	LoadshedTxDefaultPriority       int            `json:"-"`
 }
 
 type (
@@ -1218,6 +1220,9 @@ func (c *TabletConfig) Verify() error {
 	if v := c.LoadshedOlapReadDefaultPriority; !loadshed.IsValidPriority(v) {
 		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--loadshed-olap-read-default-priority must be >= 0 and <= 100 (specified value: %d)", v)
 	}
+	if v := c.LoadshedTxDefaultPriority; !loadshed.IsValidPriority(v) {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--loadshed-tx-default-priority must be >= 0 and <= 100 (specified value: %d)", v)
+	}
 	if err := c.verifyLoadshedConfig(); err != nil {
 		return err
 	}
@@ -1464,6 +1469,7 @@ var defaultConfig = TabletConfig{
 	LoadshedOlapRead:                defaultLoadshedConfig(5 * time.Millisecond),
 	LoadshedOlapReadDefaultPriority: sqlparser.MaxPriorityValue,
 	LoadshedTx:                      defaultLoadshedConfig(20 * time.Millisecond),
+	LoadshedTxDefaultPriority:       sqlparser.MaxPriorityValue,
 }
 
 func defaultLoadshedConfig(target time.Duration) LoadshedConfig {
