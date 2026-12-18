@@ -108,12 +108,12 @@ func NewSnake[T any](cfg SnakeConfig) *Snake[T] {
 
 		initialTargetShadowRequired: stats.NewHistogram("", "", initialTargetShadowMetricCutoffsMs),
 	}
-	s.q = newCoDelQueue[T](cfg.CoDel, defaultClock, s.lockedScheduleDropTimer, s.lockedStopDropTimer)
+	s.q = newCoDelQueue[T](cfg.CoDel, func() int64 { return s.clockFunc() }, s.lockedScheduleDropTimer, s.lockedStopDropTimer)
 	return s
 }
 
 func (s *Snake[T]) lockedObserveLengths() {
-	s.queueLen.Add(int64(s.q.lockedLen()))
+	s.queueLen.Add(int64(s.q.len()))
 	s.droppableLen.Add(int64(s.q.droppableLen))
 }
 
@@ -141,7 +141,7 @@ func (s *Snake[T]) enqueue(value T, priority int, migrated bool) (*Request[T], [
 	}
 	req := newRequest(value, priority)
 	req.codelqProtected = migrated
-	s.q.lockedEnqueueIf(req, s.loadsheddingAllowed())
+	s.q.enqueueIf(req, s.loadsheddingAllowed())
 	s.length.Add(1)
 	s.lockedObserveInitialTargetShadow(nil)
 	s.lockedStartInitialTargetShadow(req)
@@ -161,14 +161,14 @@ func (s *Snake[T]) DequeueMatching(match func(T) bool) (T, bool, []T) {
 
 func (s *Snake[T]) dequeue(match func(T) bool) (T, bool, []T) {
 	pending := s.lockedEnqueueAdvance()
-	req := s.q.lockedPeek()
+	req := s.q.peek()
 	if match != nil {
-		req = s.q.lockedFind(match)
+		req = s.q.find(match)
 	}
 	var value T
 	ok := false
 	if req != nil {
-		s.q.lockedDequeue(req)
+		s.q.dequeue(req)
 		s.length.Add(-1)
 		now := s.clockFunc()
 		s.lockedAccrueDropping(now)
@@ -204,15 +204,15 @@ func (s *Snake[T]) CountMatching(match func(T) bool) int {
 // Drain bypasses shedding and requires the caller to hold the parent mutex.
 func (s *Snake[T]) Drain() []T {
 	s.lockedObserveInitialTargetShadow(nil)
-	s.q.lockedDisable()
+	s.q.disable()
 
 	values := make([]T, 0, s.Len())
 	for {
-		req := s.q.lockedPeek()
+		req := s.q.peek()
 		if req == nil {
 			break
 		}
-		s.q.lockedDequeue(req)
+		s.q.dequeue(req)
 		s.length.Add(-1)
 		values = append(values, req.value)
 		var zero T
@@ -228,7 +228,7 @@ func (s *Snake[T]) Cancel(req *Request[T]) bool {
 	if req.codelqElem == nil {
 		return false
 	}
-	s.q.lockedRemove(req)
+	s.q.remove(req)
 	s.length.Add(-1)
 	var zero T
 	req.value = zero
@@ -258,7 +258,7 @@ func (s *Snake[T]) DropForMemoryPressure(incomingPriority int) (T, bool) {
 		}
 	}
 	if victim == nil && incomingPriority == PriorityUndroppable {
-		victim = s.q.lockedPeek()
+		victim = s.q.peek()
 	}
 	if victim == nil || victim.priority < incomingPriority {
 		s.recordAcquire(incomingPriority)
@@ -271,7 +271,7 @@ func (s *Snake[T]) DropForMemoryPressure(incomingPriority int) (T, bool) {
 		s.initialTargetShadow.waitingForDrain = true
 	}
 	value := victim.value
-	s.q.lockedRemove(victim)
+	s.q.remove(victim)
 	s.length.Add(-1)
 	var zero T
 	victim.value = zero
@@ -293,32 +293,32 @@ func (s *Snake[T]) CancelMatching(match func(T) bool) bool {
 func (s *Snake[T]) lockedEnqueueAdvance() []*Request[T] {
 	s.lockedObserveInitialTargetShadow(nil)
 	if !s.loadsheddingAllowed() {
-		s.q.lockedDisable()
+		s.q.disable()
 		return nil
 	}
 
-	s.q.lockedEnable()
+	s.q.enable()
 	var dropped []*Request[T]
-	s.q.lockedRunTimer(func() bool {
+	s.q.runTimer(func() bool {
 		if s.q.droppableLen <= keepDroppableFloor {
 			return false
 		}
-		elem := s.q.lockedFindLowestPriorityDroppable()
+		elem := s.q.findLowestPriorityDroppable()
 		if elem == nil {
 			return false
 		}
 		req := elem.Value
-		s.q.lockedRemove(req)
+		s.q.remove(req)
 		dropped = append(dropped, req)
 		return true
 	})
-	s.interval.Add(s.q.lockedCurrentInterval())
+	s.interval.Add(s.q.currentInterval())
 	s.dropCount.Add(int64(s.q.count))
 	return dropped
 }
 
 func (s *Snake[T]) lockedObserveDropping() {
-	dropping := !s.q.lockedIsHealthy()
+	dropping := !s.q.isHealthy()
 	if dropping == (s.droppingSinceNs.Load() != 0) {
 		return
 	}
@@ -326,7 +326,7 @@ func (s *Snake[T]) lockedObserveDropping() {
 }
 
 func (s *Snake[T]) lockedAccrueDropping(now int64) {
-	dropping := !s.q.lockedIsHealthy()
+	dropping := !s.q.isHealthy()
 	switch {
 	case dropping && s.droppingSinceNs.Load() == 0:
 		s.droppingSinceNs.Store(now)

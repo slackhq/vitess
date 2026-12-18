@@ -31,7 +31,7 @@ func defaultSnakeConfig() SnakeConfig {
 
 func lockedEnqueueShadowTestRequest(s *Snake[struct{}], priority int) *Request[struct{}] {
 	req := newRequest(struct{}{}, priority)
-	s.q.lockedEnqueueIf(req, s.loadsheddingAllowed())
+	s.q.enqueueIf(req, s.loadsheddingAllowed())
 	return req
 }
 
@@ -136,7 +136,6 @@ func TestInitialTargetShadow_ShadowModeRecordsBurst(t *testing.T) {
 	cfg.Mode = func() Mode { return ModeShadow }
 	s := NewSnake[struct{}](cfg)
 	s.clockFunc = now.Load
-	s.q.nowNs = now.Load
 
 	exp := newFakeExporter()
 	PublishStats(exp, "SnakeOltpRead", s)
@@ -208,14 +207,15 @@ func TestInitialTargetShadow_StartsAtBacklogTransition(t *testing.T) {
 	cfg := defaultSnakeConfig()
 	cfg.Mode = func() Mode { return ModeShadow }
 	s := NewSnake[struct{}](cfg)
-	s.clockFunc = func() int64 { return int64(2 * time.Millisecond) }
-	s.q.nowNs = func() int64 { return int64(time.Millisecond) }
+	clock := newTestClock()
+	clock.advance(time.Millisecond.Nanoseconds())
+	s.clockFunc = clock.nowFunc
 
 	req := lockedEnqueueShadowTestRequest(s, 1)
+	clock.advance(time.Millisecond.Nanoseconds())
 	s.lockedStartInitialTargetShadow(req)
-	startedAtNs := s.initialTargetShadow.startedAtNs
 
-	assert.Equal(t, int64(time.Millisecond), startedAtNs)
+	assert.Equal(t, int64(time.Millisecond), s.initialTargetShadow.startedAtNs)
 }
 
 func TestInitialTargetShadow_RuntimeDisableDoesNotStartWithExistingBacklog(t *testing.T) {
@@ -311,7 +311,6 @@ func TestInitialTargetShadow_DeadlineTimerCompletesWithoutTraffic(t *testing.T) 
 	cfg.Mode = func() Mode { return ModeShadow }
 	s := NewSnake[struct{}](cfg)
 	s.clockFunc = now.Load
-	s.q.nowNs = now.Load
 
 	exp := newFakeExporter()
 	PublishStats(exp, "SnakeOltpRead", s)
@@ -406,7 +405,6 @@ func TestInitialTargetShadow_FinalCancellationCountsAsDrain(t *testing.T) {
 	cfg.Mode = func() Mode { return ModeShadow }
 	s := NewSnake[struct{}](cfg)
 	s.clockFunc = now.Load
-	s.q.nowNs = now.Load
 
 	exp := newFakeExporter()
 	PublishStats(exp, "SnakeOltpRead", s)

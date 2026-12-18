@@ -68,7 +68,7 @@ func PublishStats[T any](exporter statsExporter, prefix string, s *Snake[T]) {
 	})
 	s.shedByPriority = exporter.NewCountersWithMultiLabels(prefix+"ShedByPriority", "Cumulative requests shed by the Snake load shedder, labeled by query priority (\"0\" undroppable, \"1\" most important .. \"100\" least); sum equals ShedCount", []string{"priority"})
 	s.acquireByPriority = exporter.NewCountersWithMultiLabels(prefix+"AcquireByPriority", "Cumulative Acquire attempts (offered load) labeled by query priority (\"0\" undroppable, \"1\" most important .. \"100\" least); ShedByPriority/AcquireByPriority is the per-priority shed rate", []string{"priority"})
-	exporter.NewCounterFunc(prefix+"DroppingNanosTotal", "Cumulative nanoseconds Snake CoDel spent in the dropping state; rate() yields the fraction of time shedding", func() int64 {
+	exporter.NewCounterFunc(prefix+"DroppingNanosTotal", "Cumulative nanoseconds CoDel spent in the dropping state, including time when the queue floor prevented shedding. ShedCount measures actual drops.", func() int64 {
 		return s.DroppingNanos()
 	})
 	exporter.NewCounterFunc(prefix+"InitialTargetShadow20xCensoredCount", "Cumulative fixed-20x initial-target shadow bursts censored because shadow mode ended or memory-pressure admission changed the workload before an outcome was known", func() int64 {
