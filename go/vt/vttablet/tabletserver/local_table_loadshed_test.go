@@ -39,5 +39,9 @@ func TestGetConnPriority(t *testing.T) {
 	assert.Equal(t, 17, qre.getConnPriority())
 
 	qre.plan = &TabletPlan{Plan: &planbuilder.Plan{UsesOnlyLocalTables: false}}
+	qre.options.Priority = "invalid"
+	logger := newTestLogger()
+	t.Cleanup(logger.Close)
 	assert.Equal(t, loadshed.PriorityUndroppable, qre.getConnPriority())
+	assert.Empty(t, logger.getLogs())
 }

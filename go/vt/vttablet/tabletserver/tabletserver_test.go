@@ -1613,9 +1613,13 @@ func TestMessageAck(t *testing.T) {
 	assert.Contains(t, err.Error(), want)
 
 	db.AddQueryPattern("update msg set time_acked = .*", &sqltypes.Result{RowsAffected: 1})
+	tsv.config.TxThrottlerDefaultPriority = 37
+	throttler := &recordingTxThrottler{}
+	tsv.txThrottler = throttler
 	count, err := tsv.MessageAck(ctx, &target, "msg", ids)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, count)
+	assert.Equal(t, []int{37}, throttler.takePriorities())
 }
 
 func TestMessageAckIsUndroppable(t *testing.T) {

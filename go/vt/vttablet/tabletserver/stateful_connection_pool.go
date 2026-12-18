@@ -177,7 +177,7 @@ func (sf *StatefulConnectionPool) NewConn(ctx context.Context, options *querypb.
 	var conn *connpool.PooledConn
 	var err error
 	priority := priorityFromOptions(options, sf.env.Config().LoadshedTxDefaultPriority)
-	if tabletenv.IsLocalContext(ctx) {
+	if tabletenv.IsLocalContext(ctx) || loadshed.IsUndroppable(ctx) {
 		priority = loadshed.PriorityUndroppable
 	}
 
