@@ -351,7 +351,7 @@ func TestLoadshedConfigDefaultsOff(t *testing.T) {
 	assert.Equal(t, LoadshedModeOff, cfg.LoadshedOlapRead.ModeValue())
 	assert.Equal(t, LoadshedModeOff, cfg.LoadshedTx.ModeValue())
 	assert.NotZero(t, cfg.LoadshedOltpRead.TargetValue())
-	assert.NotZero(t, cfg.LoadshedOlapRead.TargetValue())
+	assert.Equal(t, 8*time.Millisecond, cfg.LoadshedOlapRead.TargetValue())
 	assert.NotZero(t, cfg.LoadshedTx.TargetValue())
 	assert.Equal(t, sqlparser.MaxPriorityValue, cfg.LoadshedTxDefaultPriority)
 	assert.Equal(t, sqlparser.MaxPriorityValue, cfg.LoadshedOltpReadDefaultPriority)
@@ -578,6 +578,9 @@ func TestLoadshedFlagsAreIndependentPerPool(t *testing.T) {
 	currentConfig = *NewDefaultConfig()
 	fs := pflag.NewFlagSet("TestLoadshedFlags", pflag.ContinueOnError)
 	registerTabletEnvFlags(fs)
+
+	assert.Equal(t, LoadshedModeOff, currentConfig.LoadshedOlapRead.Mode)
+	assert.Equal(t, 8*time.Millisecond, currentConfig.LoadshedOlapRead.Target)
 
 	require.NoError(t, fs.Set("loadshed-oltp-read-mode", "enabled-replicas"))
 	require.NoError(t, fs.Set("loadshed-oltp-read-default-priority", "17"))
