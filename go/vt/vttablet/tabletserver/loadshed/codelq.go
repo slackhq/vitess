@@ -156,6 +156,8 @@ type (
 		// lockstep with droppableLen: every insert/remove pairs with a ++/--.
 		droppable droppableIndex[T]
 
+		priorityInheritors map[string]*Request[T]
+
 		cfg               CoDelConfig
 		nowNs             func() int64
 		scheduleDropTimer func(delayNs int64)
@@ -165,12 +167,13 @@ type (
 
 func newCoDelQueue[T any](cfg CoDelConfig, nowNs func() int64, scheduleDropTimer func(delayNs int64), stopDropTimer func()) *CoDelQueue[T] {
 	q := &CoDelQueue[T]{
-		queue:             list.New[*Request[T]](),
-		count:             1,
-		cfg:               cfg,
-		nowNs:             nowNs,
-		scheduleDropTimer: scheduleDropTimer,
-		stopDropTimer:     stopDropTimer,
+		queue:              list.New[*Request[T]](),
+		count:              1,
+		priorityInheritors: make(map[string]*Request[T]),
+		cfg:                cfg,
+		nowNs:              nowNs,
+		scheduleDropTimer:  scheduleDropTimer,
+		stopDropTimer:      stopDropTimer,
 	}
 	q.droppable.init()
 	return q
@@ -197,6 +200,9 @@ func (q *CoDelQueue[T]) enqueueIf(req *Request[T], enabled bool) {
 
 	req.codelqEnqueuedAtNs = now
 	req.codelqElem = q.queue.PushBack(req)
+	if req.priorityInheritanceKey != "" {
+		q.priorityInheritors[req.priorityInheritanceKey] = req
+	}
 
 	if req.isDroppable() {
 		q.droppableLen++
@@ -272,13 +278,20 @@ func (q *CoDelQueue[T]) remove(r *Request[T]) {
 	}
 	q.queue.Remove(r.codelqElem)
 	r.codelqElem = nil
+	if r.priorityInheritanceKey != "" && q.priorityInheritors[r.priorityInheritanceKey] == r {
+		delete(q.priorityInheritors, r.priorityInheritanceKey)
+	}
 
 	if r.isDroppable() {
-		q.droppableLen--
-		q.droppable.remove(r)
-		if q.droppableLen == 0 && q.dropping {
-			q.dropping = false
-		}
+		q.removeDroppable(r)
+	}
+}
+
+func (q *CoDelQueue[T]) removeDroppable(r *Request[T]) {
+	q.droppableLen--
+	q.droppable.remove(r)
+	if q.droppableLen == 0 && q.dropping {
+		q.dropping = false
 	}
 }
 
