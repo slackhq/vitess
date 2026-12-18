@@ -34,7 +34,7 @@ type PoolConfig interface {
 type waitlistStatsExporter interface {
 	Name() string
 	NewCounterFunc(name, help string, f func() int64) *stats.CounterFunc
-	NewCountersWithMultiLabels(name, help string, labels []string) *stats.CountersWithMultiLabels
+	NewCountersFuncWithMultiLabels(name, help string, labels []string, sample func() map[string]int64) *stats.CountersFuncWithMultiLabels
 	NewGaugesFuncWithMultiLabels(name, help string, labels []string, sample func() map[string]int64) *stats.GaugesFuncWithMultiLabels
 	NewHistogram(name, help string, cutoffs []int64) *stats.Histogram
 }

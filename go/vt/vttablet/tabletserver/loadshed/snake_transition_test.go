@@ -57,16 +57,19 @@ func TestSnakeDrain(t *testing.T) {
 	assert.Zero(t, snake.Len())
 }
 
-func TestSnakeEnqueueExistingDoesNotCountAcquire(t *testing.T) {
-	snake := NewSnake[string](SnakeConfig{})
+func TestSnakeQueuedByPriorityMetric(t *testing.T) {
+	snake := NewSnake[string](SnakeConfig{DefaultPriority: numPriorityBuckets})
 	exporter := newFakeExporter()
 	PublishStats(exporter, "SnakeTest", snake)
 
-	snake.Enqueue("new", 1)
-	snake.EnqueueExisting("existing", PriorityUndroppable)
+	snake.Enqueue("protected", PriorityUndroppable)
+	snake.Enqueue("default priority", -1)
+	snake.EnqueueExisting("existing", 1)
 
-	require.Contains(t, exporter.multiCounters, "SnakeTestAcquireByPriority")
-	assert.Equal(t, map[string]int64{"1": 1}, exporter.multiCounters["SnakeTestAcquireByPriority"].Counts())
+	require.Contains(t, exporter.multiCounters, "SnakeTestQueuedByPriority")
+	counter := exporter.multiCounters["SnakeTestQueuedByPriority"]
+	assert.Equal(t, []string{"priority"}, counter.Labels())
+	assert.Equal(t, map[string]int64{"0": 1, "100": 1}, counter.Counts())
 }
 
 func TestSnakeShedByPriorityMetric(t *testing.T) {
