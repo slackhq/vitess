@@ -103,6 +103,8 @@ type stateManager struct {
 	reason               string
 	transitionErr        error
 
+	tabletType atomic.Int32
+
 	rw *requestsWaiter
 
 	// QueryList does not have an Open or Close.
@@ -205,6 +207,7 @@ func (sm *stateManager) Init(env tabletenv.Env, target *querypb.Target) {
 	sm.unhealthyThreshold.Store(env.Config().Healthcheck.UnhealthyThreshold.Nanoseconds())
 	sm.shutdownGracePeriod = env.Config().GracePeriods.Shutdown
 	sm.transitionGracePeriod = env.Config().GracePeriods.Transition
+	sm.tabletType.Store(int32(sm.target.GetTabletType()))
 }
 
 // SetServingType changes the state to the specified settings.
@@ -667,6 +670,7 @@ func (sm *stateManager) setState(tabletType topodatapb.TabletType, state serving
 		_, _ = sm.refreshReplHealthLocked()
 	}
 	sm.state = state
+	sm.tabletType.Store(int32(tabletType))
 	// Broadcast also obtains a lock. Trigger in a goroutine to avoid a deadlock.
 	go sm.hcticks.Trigger()
 }
