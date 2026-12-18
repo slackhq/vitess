@@ -70,15 +70,20 @@ func (e *fakeWaitlistStatsExporter) NewHistogram(_ string, help string, cutoffs 
 type testPoolConfig struct {
 	minDropDelay    time.Duration
 	initialInterval time.Duration
+	mode            func() loadshed.Mode
 }
 
 func (c testPoolConfig) LoadshedConfig(string) loadshed.SnakeConfig {
+	mode := c.mode
+	if mode == nil {
+		mode = func() loadshed.Mode { return loadshed.ModeEnabled }
+	}
 	minDropDelay := c.minDropDelay
 	if minDropDelay == 0 {
 		minDropDelay = time.Millisecond
 	}
 	return loadshed.SnakeConfig{
-		Mode: func() loadshed.Mode { return loadshed.ModeEnabled },
+		Mode: mode,
 		CoDel: loadshed.CoDelConfig{
 			IntervalNs:        func() int64 { return time.Millisecond.Nanoseconds() },
 			InitialIntervalNs: func() int64 { return c.initialInterval.Nanoseconds() },
@@ -613,6 +618,47 @@ func TestWaitlistMovesQueuedRequestsBetweenLegacyAndSnake(t *testing.T) {
 	close(poolClose)
 	for range 3 {
 		assert.ErrorIs(t, <-errs, ErrConnPoolClosed)
+	}
+}
+
+func TestWaitlistModeSnapshot(t *testing.T) {
+	for _, timer := range []struct {
+		name string
+		run  func(*waitlist[*TestConn])
+	}{
+		{"drop", (*waitlist[*TestConn]).runDropTimer},
+		{"shadow", (*waitlist[*TestConn]).runShadowTimer},
+	} {
+		t.Run(timer.name, func(t *testing.T) {
+			desired := loadshed.ModeOff
+			reads := 0
+			config := testPoolConfig{mode: func() loadshed.Mode {
+				reads++
+				mode := desired
+				if mode == loadshed.ModeShadow {
+					desired = loadshed.ModeOff
+				}
+				return mode
+			}}
+			wl := waitlist[*TestConn]{}
+			wl.init("ConnPool", config)
+			wl.list.PushBack(waiter[*TestConn]{})
+
+			desired = loadshed.ModeShadow
+			reads = 0
+			timer.run(&wl)
+			assert.Equal(t, 1, reads)
+			assert.Equal(t, loadshed.ModeShadow, wl.activeMode)
+			assert.Equal(t, 1, wl.snake.Len())
+			assert.Zero(t, wl.list.Len())
+
+			reads = 0
+			timer.run(&wl)
+			assert.Equal(t, 1, reads)
+			assert.Equal(t, loadshed.ModeOff, wl.activeMode)
+			assert.Zero(t, wl.snake.Len())
+			assert.Equal(t, 1, wl.list.Len())
+		})
 	}
 }
 
