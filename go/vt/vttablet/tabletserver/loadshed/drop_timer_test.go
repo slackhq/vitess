@@ -52,7 +52,7 @@ func TestSnakeDropTimerReArmsAfterEarlyFire(t *testing.T) {
 			s.clockFunc = clock.nowFunc
 
 			// Burst 1 arms the timer for 100ms.
-			s.Enqueue(0, 1, "")
+			s.Enqueue(0, "", 1, "")
 			require.True(t, s.dropTimerArmed)
 			require.Equal(t, 100*ms, s.dropTimerExpectedNs)
 			clock.now = 40 * ms
@@ -61,7 +61,7 @@ func TestSnakeDropTimerReArmsAfterEarlyFire(t *testing.T) {
 			// Burst 2 re-seeds dropNextNs to 160ms; the armed timer keeps 100ms.
 			clock.now = 60 * ms
 			for i := 1; i <= waiters; i++ {
-				s.Enqueue(i, 1, "")
+				s.Enqueue(i, "", 1, "")
 			}
 			queued := waiters
 			if !tc.dropping {
@@ -70,16 +70,16 @@ func TestSnakeDropTimerReArmsAfterEarlyFire(t *testing.T) {
 				queued--
 			}
 			// The pool now stalls: no Get or Put from here on.
-			require.Equal(t, 160*ms, s.q.dropNextNs)
+			require.Equal(t, 160*ms, s.q.codelq.dropNextNs)
 			require.Equal(t, 100*ms, s.dropTimerExpectedNs)
-			require.Equal(t, tc.dropping, s.q.dropping)
-			require.Equal(t, queued, s.q.droppableLen)
-			count := s.q.count
+			require.Equal(t, tc.dropping, s.q.codelq.dropping)
+			require.Equal(t, queued, s.q.lockedDroppableLen())
+			count := s.q.lockedCount()
 
 			clock.now = 100 * ms
 			assert.Empty(t, s.LockedDropTimerFired(), "the early fire must not shed")
-			assert.Equal(t, count, s.q.count)
-			assert.Equal(t, tc.dropping, s.q.dropping)
+			assert.Equal(t, count, s.q.lockedCount())
+			assert.Equal(t, tc.dropping, s.q.codelq.dropping)
 			require.True(t, s.dropTimerArmed, "the early fire must leave a timer armed")
 
 			// Later fires shed down to the floor with no other traffic.
@@ -90,7 +90,7 @@ func TestSnakeDropTimerReArmsAfterEarlyFire(t *testing.T) {
 				shed += len(s.LockedDropTimerFired())
 			}
 			assert.Equal(t, queued-keepDroppableFloor, shed)
-			assert.Equal(t, keepDroppableFloor, s.q.droppableLen)
+			assert.Equal(t, keepDroppableFloor, s.q.lockedDroppableLen())
 		})
 	}
 }
