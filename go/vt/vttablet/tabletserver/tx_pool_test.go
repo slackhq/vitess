@@ -519,7 +519,7 @@ func TestTxPoolLocalRequestIsUndroppable(t *testing.T) {
 			if conn != nil {
 				conn.Release(tx.ConnRelease)
 			}
-			if errors.Is(err, errDMLLoadShed) {
+			if errors.Is(err, errTxPoolLoadShed) {
 				select {
 				case shed <- struct{}{}:
 				default:
