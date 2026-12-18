@@ -41,6 +41,7 @@ type TestState struct {
 	chaos                      struct {
 		delayConnect time.Duration
 		failConnect  atomic.Bool
+		failConnects atomic.Int32 // fail this many connects, then succeed
 		failApply    bool
 	}
 }
@@ -108,7 +109,7 @@ func newConnector(state *TestState) Connector[*TestConn] {
 		if state.chaos.delayConnect != 0 {
 			time.Sleep(state.chaos.delayConnect)
 		}
-		if state.chaos.failConnect.Load() {
+		if state.chaos.failConnect.Load() || state.chaos.failConnects.Add(-1) >= 0 {
 			return nil, fmt.Errorf("failed to connect: forced failure")
 		}
 		return &TestConn{

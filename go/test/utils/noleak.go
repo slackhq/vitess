@@ -82,6 +82,7 @@ func ensureNoGoroutines() error {
 		goleak.IgnoreTopFunction("vitess.io/vitess/go/vt/vttablet/tabletserver/throttle.initThrottleTicker.func1.1"),
 		goleak.IgnoreTopFunction("vitess.io/vitess/go/vt/vttablet/tabletserver/throttle.NewBackgroundClient.initThrottleTicker.func1.1"),
 		goleak.IgnoreTopFunction("vitess.io/vitess/go/stats.(*Rates).track"),
+		goleak.IgnoreAnyFunction("vitess.io/vitess/go/pools/smartconnpool.(*runnableBaseline).run"),
 		goleak.IgnoreTopFunction("testing.tRunner.func1"),
 	}
 

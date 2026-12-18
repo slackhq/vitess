@@ -18,6 +18,7 @@ package connpool
 
 import (
 	"context"
+	"runtime"
 	"testing"
 	"time"
 
@@ -61,6 +62,57 @@ func TestLoadshedConfigMissing(t *testing.T) {
 			assert.Equal(t, loadshed.SnakeConfig{}, adapter.LoadshedConfig("ConnPool"))
 		}
 	}
+}
+
+func TestAdmissionConfigOnlyForOltpReadPool(t *testing.T) {
+	cfg := tabletenv.NewDefaultConfig()
+	env := tabletenv.NewEnv(vtenv.NewTestEnv(), cfg, t.Name())
+	longLane := int64(cfg.LoadshedOltpReadAdmission.LongLaneLimit(runtime.GOMAXPROCS(0)))
+	assert.Equal(t, smartconnpool.AdmissionConfig{
+		Toggleable:     true,
+		LongLane:       longLane,
+		StallMultiple:  2,
+		MeanDecay:      time.Minute,
+		MeanSeed:       2 * time.Millisecond,
+		EscapeBackstop: 4,
+	}, admissionConfig(env, "ConnPool"))
+	off := NewPool(env, "ConnPool", tabletenv.ConnPoolConfig{Size: 16})
+	assert.False(t, off.AdmissionEnabled())
+	off.SetAdmissionTokenLimit(4)
+	require.NoError(t, off.SetAdmissionEnabled(true), "the OLTP read pool can turn admission on at runtime")
+
+	cfg.LoadshedOltpReadAdmission.Mode = tabletenv.AdmissionModeEnabled
+	cfg.LoadshedOltpReadAdmission.FixedTokens = 12
+	cfg.LoadshedOltpReadAdmission.StallTimer = true
+	cfg.LoadshedOltpReadAdmission.StallMultiple = 3
+	cfg.LoadshedOltpReadAdmission.MeanDecay = time.Second
+	cfg.LoadshedOltpReadAdmission.MeanSeed = time.Millisecond
+	cfg.LoadshedOltpReadAdmission.EscapeBackstop = 0
+	assert.Equal(t, smartconnpool.AdmissionConfig{
+		Enabled:       true,
+		Toggleable:    true,
+		Tokens:        12,
+		LongLane:      longLane,
+		StallTimer:    true,
+		StallMultiple: 3,
+		MeanDecay:     time.Second,
+		MeanSeed:      time.Millisecond,
+	}, admissionConfig(env, "ConnPool"))
+	for _, name := range []string{"StreamConnPool", "TransactionPool", "FoundRowsPool", ""} {
+		assert.Equal(t, smartconnpool.AdmissionConfig{}, admissionConfig(env, name), name)
+	}
+	assert.Equal(t, smartconnpool.AdmissionConfig{}, admissionConfig(tabletenv.NewEnv(vtenv.NewTestEnv(), nil, t.Name()), "ConnPool"))
+
+	pool := NewPool(env, "ConnPool", tabletenv.ConnPoolConfig{Size: 16})
+	assert.True(t, pool.AdmissionEnabled())
+	assert.EqualValues(t, 12, pool.AdmissionTokenLimit())
+	assert.True(t, pool.AdmissionStallTimer())
+	assert.Equal(t, 3.0, pool.AdmissionStallMultiple())
+	assert.Equal(t, time.Millisecond, pool.AdmissionCalmMean())
+	assert.Zero(t, pool.AdmissionEscapeBackstop())
+	stream := NewPool(env, "StreamConnPool", tabletenv.ConnPoolConfig{Size: 16})
+	assert.False(t, stream.AdmissionEnabled())
+	assert.Error(t, stream.SetAdmissionEnabled(true))
 }
 
 func TestLoadshedModeFollowsTabletType(t *testing.T) {

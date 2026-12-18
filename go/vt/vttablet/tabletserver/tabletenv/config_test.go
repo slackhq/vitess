@@ -609,6 +609,105 @@ func TestLoadshedFlagsAreIndependentPerPool(t *testing.T) {
 	assert.NoError(t, currentConfig.Verify())
 }
 
+func TestAdmissionFlags(t *testing.T) {
+	original := currentConfig
+	t.Cleanup(func() { currentConfig = original })
+
+	currentConfig = *NewDefaultConfig()
+	assert.False(t, currentConfig.LoadshedOltpReadAdmission.IsEnabled())
+	assert.Equal(t, 48, currentConfig.LoadshedOltpReadAdmission.LongLaneLimit(8))
+	assert.Equal(t, 64, currentConfig.LoadshedOltpReadAdmission.LongLaneLimit(16))
+
+	fs := pflag.NewFlagSet("TestAdmissionFlags", pflag.ContinueOnError)
+	registerTabletEnvFlags(fs)
+	require.Error(t, fs.Set("loadshed-oltp-read-admission-mode", "shadow"))
+	require.NoError(t, fs.Set("loadshed-oltp-read-admission-mode", "enabled"))
+	require.NoError(t, fs.Set("loadshed-oltp-read-admission-fixed-tokens", "12"))
+	require.NoError(t, fs.Set("loadshed-oltp-read-admission-long-lane", "2"))
+	require.NoError(t, fs.Set("loadshed-oltp-read-admission-long-lane-min", "5"))
+	assert.False(t, currentConfig.LoadshedOltpReadAdmission.StallTimer)
+	assert.Equal(t, 2.0, currentConfig.LoadshedOltpReadAdmission.StallMultiple)
+	assert.Equal(t, time.Minute, currentConfig.LoadshedOltpReadAdmission.MeanDecay)
+	assert.Equal(t, 2*time.Millisecond, currentConfig.LoadshedOltpReadAdmission.MeanSeed)
+	assert.Equal(t, 4.0, currentConfig.LoadshedOltpReadAdmission.EscapeBackstop)
+	require.NoError(t, fs.Set("loadshed-oltp-read-admission-stall-timer", "true"))
+	require.NoError(t, fs.Set("loadshed-oltp-read-admission-stall-multiple", "3.5"))
+	require.NoError(t, fs.Set("loadshed-oltp-read-admission-mean-decay", "30s"))
+	require.NoError(t, fs.Set("loadshed-oltp-read-admission-mean-seed", "5ms"))
+	require.NoError(t, fs.Set("loadshed-oltp-read-admission-escape-backstop", "0"))
+
+	assert.Equal(t, AdmissionConfig{
+		Mode:           AdmissionModeEnabled,
+		FixedTokens:    12,
+		LongLane:       2,
+		LongLaneMin:    5,
+		StallTimer:     true,
+		StallMultiple:  3.5,
+		MeanDecay:      30 * time.Second,
+		MeanSeed:       5 * time.Millisecond,
+		EscapeBackstop: 0,
+	}, currentConfig.LoadshedOltpReadAdmission)
+	assert.True(t, currentConfig.LoadshedOltpReadAdmission.IsEnabled())
+	assert.Equal(t, 5, currentConfig.LoadshedOltpReadAdmission.LongLaneLimit(2))
+	assert.Equal(t, 8, currentConfig.LoadshedOltpReadAdmission.LongLaneLimit(4))
+
+	currentConfig.OltpReadPool.Size = 16
+	require.NoError(t, currentConfig.Verify())
+	for flag, value := range map[string]string{
+		"loadshed-oltp-read-admission-stall-multiple":  "+Inf",
+		"loadshed-oltp-read-admission-escape-backstop": "Inf",
+	} {
+		before := currentConfig.LoadshedOltpReadAdmission
+		require.NoError(t, fs.Set(flag, value), "pflag parses %s", value)
+		assert.ErrorContains(t, currentConfig.Verify(), flag+" must be", "%s=%s", flag, value)
+		currentConfig.LoadshedOltpReadAdmission = before
+	}
+}
+
+func TestVerifyAdmissionConfig(t *testing.T) {
+	tests := []struct {
+		name   string
+		modify func(*AdmissionConfig)
+		err    string
+	}{
+		{name: "default", modify: func(*AdmissionConfig) {}},
+		{name: "off ignores tokens", modify: func(c *AdmissionConfig) { c.FixedTokens = 1000 }},
+		{name: "enabled", modify: func(c *AdmissionConfig) { c.Mode, c.FixedTokens = AdmissionModeEnabled, 10 }},
+		{name: "enabled at pool size", modify: func(c *AdmissionConfig) { c.Mode, c.FixedTokens = AdmissionModeEnabled, 16 }},
+		{name: "enabled without tokens", modify: func(c *AdmissionConfig) { c.Mode = AdmissionModeEnabled }, err: "fixed-tokens must be > 0"},
+		{name: "tokens above pool size", modify: func(c *AdmissionConfig) { c.Mode, c.FixedTokens = AdmissionModeEnabled, 17 }, err: "must be <= --queryserver-config-pool-size"},
+		{name: "negative tokens", modify: func(c *AdmissionConfig) { c.FixedTokens = -1 }, err: "fixed-tokens must be >= 0"},
+		{name: "negative long lane", modify: func(c *AdmissionConfig) { c.LongLane = -1 }, err: "long-lane must be >= 0"},
+		{name: "negative long lane min", modify: func(c *AdmissionConfig) { c.LongLaneMin = -1 }, err: "long-lane-min must be >= 0"},
+		{name: "stall timer", modify: func(c *AdmissionConfig) {
+			c.Mode, c.FixedTokens, c.StallTimer, c.StallMultiple, c.EscapeBackstop = AdmissionModeEnabled, 10, true, 0.5, 0
+		}},
+		{name: "zero stall multiple", modify: func(c *AdmissionConfig) { c.StallMultiple = 0 }, err: "stall-multiple must be > 0"},
+		{name: "negative stall multiple", modify: func(c *AdmissionConfig) { c.StallMultiple = -1 }, err: "stall-multiple must be > 0"},
+		{name: "NaN stall multiple", modify: func(c *AdmissionConfig) { c.StallMultiple = math.NaN() }, err: "stall-multiple must be > 0"},
+		{name: "infinite stall multiple", modify: func(c *AdmissionConfig) { c.StallMultiple = math.Inf(1) }, err: "stall-multiple must be > 0 and finite"},
+		{name: "huge stall multiple", modify: func(c *AdmissionConfig) { c.StallMultiple = math.MaxFloat64 }},
+		{name: "zero mean decay", modify: func(c *AdmissionConfig) { c.MeanDecay = 0 }, err: "mean-decay must be > 0"},
+		{name: "zero mean seed", modify: func(c *AdmissionConfig) { c.MeanSeed = 0 }, err: "mean-seed must be > 0"},
+		{name: "negative escape backstop", modify: func(c *AdmissionConfig) { c.EscapeBackstop = -1 }, err: "escape-backstop must be >= 0"},
+		{name: "NaN escape backstop", modify: func(c *AdmissionConfig) { c.EscapeBackstop = math.NaN() }, err: "escape-backstop must be >= 0 and finite"},
+		{name: "infinite escape backstop", modify: func(c *AdmissionConfig) { c.EscapeBackstop = math.Inf(1) }, err: "escape-backstop must be >= 0 and finite"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := NewDefaultConfig()
+			cfg.OltpReadPool.Size = 16
+			tt.modify(&cfg.LoadshedOltpReadAdmission)
+			err := cfg.Verify()
+			if tt.err == "" {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorContains(t, err, tt.err)
+			}
+		})
+	}
+}
+
 func TestLoadshedConfigWiring(t *testing.T) {
 	cfg := NewDefaultConfig()
 	oltp := cfg.LoadshedConfig("ConnPool")

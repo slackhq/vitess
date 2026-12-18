@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"runtime"
 	"strings"
 	"time"
 
@@ -71,6 +72,25 @@ func (c loadshedPoolConfig) LoadshedConfig(poolName string) loadshed.SnakeConfig
 	}
 }
 
+func admissionConfig(env tabletenv.Env, poolName string) smartconnpool.AdmissionConfig {
+	config := env.Config()
+	if config == nil || poolName != "ConnPool" {
+		return smartconnpool.AdmissionConfig{}
+	}
+	admission := config.LoadshedOltpReadAdmission
+	return smartconnpool.AdmissionConfig{
+		Enabled:        admission.IsEnabled(),
+		Toggleable:     true,
+		Tokens:         int64(admission.FixedTokens),
+		LongLane:       int64(admission.LongLaneLimit(runtime.GOMAXPROCS(0))),
+		StallTimer:     admission.StallTimer,
+		StallMultiple:  admission.StallMultiple,
+		MeanDecay:      admission.MeanDecay,
+		MeanSeed:       admission.MeanSeed,
+		EscapeBackstop: admission.EscapeBackstop,
+	}
+}
+
 // Pool implements a custom connection pool for tabletserver.
 // It's similar to dbconnpool.ConnPool, but the connections it creates
 // come with built-in ability to kill in-flight queries. These connections
@@ -105,6 +125,7 @@ func NewPool(env tabletenv.Env, name string, cfg tabletenv.ConnPoolConfig) *Pool
 		WaiterCapDryRun: cfg.WaiterCapDryRun,
 		PoolName:        name,
 		PoolConfig:      loadshedPoolConfig{env: env},
+		Admission:       admissionConfig(env, name),
 	}
 
 	if name != "" {
@@ -180,6 +201,7 @@ func (cp *Pool) GetWithPriority(ctx context.Context, setting *smartconnpool.Sett
 	if err != nil {
 		return nil, err
 	}
+	conn.Conn.pooled = conn
 	if cp.getConnTime != nil {
 		if setting == nil {
 			cp.getConnTime.Record(getWithoutS, start)
