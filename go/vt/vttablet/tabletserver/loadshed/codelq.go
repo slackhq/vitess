@@ -23,11 +23,11 @@ import (
 )
 
 /*
-    The main logic is in lockedRunTimer(), which acts as a modern state-space
+    The main logic is in runTimer(), which acts as a modern state-space
     controller between "no persistent queue" and "has persistent queue".
     When it detects there is a persistent bad queue, it drops requests
     using the well known non-linear relationship of drop rate vs. throughput
-    to achieve linear change in throughput (see lockedControlLaw()).
+    to achieve linear change in throughput (see controlLaw()).
 
     All time units are in ns.
 
@@ -39,7 +39,7 @@ import (
 
     Queue State Vars:
         dropNextNs    int64 : when to drop next request. This may seem
-                              redundant since lockedRunTimer is scheduled
+                              redundant since runTimer is scheduled
                               to run at a particular time, but we need to track
                               this because that coroutine may not actually run
                               when it's supposed to, e.g. if the server is
@@ -89,8 +89,8 @@ import (
 
     Health condition (checked each easing timer fire):
       healthy := dropping=false
-      dropping is unset by lockedDequeue() when a dequeued request's queue-wait
-      sojourn < target, and by lockedRemove/lockedDequeue when
+      dropping is unset by dequeue() when a dequeued request's queue-wait
+      sojourn < target, and by remove/dequeue when
       droppableLen reaches 0; reset each timer fire. Note:
       while easing, each re-arm transiently re-marks dropping=true; the next
       fire re-evaluates health.
@@ -111,7 +111,7 @@ import (
       | timer not armed |
       *-----------------*
 
-    The timer fires (lockedRunTimer) and branches on state:
+    The timer fires (runTimer) and branches on state:
 
       dropping=true:
         drop loop: while droppableLen>0 && now>=dropNextNs, drop+count++.
@@ -127,10 +127,6 @@ import (
 */
 
 type (
-	// DroppedRequestError is returned when a request is dropped by the CoDel
-	// queue due to persistent queue buildup.
-	DroppedRequestError struct{}
-
 	// CoDelConfig holds dynamic configuration functions for the CoDel algorithm.
 	// All fields are functions to allow runtime tuning.
 	CoDelConfig struct {
@@ -148,7 +144,7 @@ type (
 		EasingLogBase func() float64
 	}
 
-	// CoDelQueue methods prefixed locked* require the higher-level owner to hold its mutex.
+	// CoDelQueue does not synchronize internally. Callers must hold the owning mutex.
 	CoDelQueue[T any] struct {
 		queue        *list.List[*Request[T]]
 		dropping     bool
@@ -169,10 +165,6 @@ type (
 	}
 )
 
-func (e *DroppedRequestError) Error() string {
-	return "request dropped by CoDel queue"
-}
-
 func newCoDelQueue[T any](cfg CoDelConfig, nowNs func() int64, scheduleDropTimer func(delayNs int64), stopDropTimer func()) *CoDelQueue[T] {
 	q := &CoDelQueue[T]{
 		queue:              list.New[*Request[T]](),
@@ -187,23 +179,23 @@ func newCoDelQueue[T any](cfg CoDelConfig, nowNs func() int64, scheduleDropTimer
 	return q
 }
 
-func (q *CoDelQueue[T]) lockedLen() int {
+func (q *CoDelQueue[T]) len() int {
 	return q.queue.Len()
 }
 
-func (q *CoDelQueue[T]) lockedIsHealthy() bool {
+func (q *CoDelQueue[T]) isHealthy() bool {
 	return !q.dropping
 }
 
-func (q *CoDelQueue[T]) lockedEnqueue(req *Request[T]) {
-	q.lockedEnqueueIf(req, true)
+func (q *CoDelQueue[T]) enqueue(req *Request[T]) {
+	q.enqueueIf(req, true)
 }
 
-// lockedEnqueueIf enqueues req. When enabled is false the queue acts as a plain
+// enqueueIf enqueues req. When enabled is false the queue acts as a plain
 // FIFO: the request is still tracked as droppable, but no CoDel episode is armed
-// and any in-flight episode is torn down (lockedDisable). This is how shadow/off
+// and any in-flight episode is torn down (disable). This is how shadow/off
 // modes run as a standard queue with no control law, timer, or drops.
-func (q *CoDelQueue[T]) lockedEnqueueIf(req *Request[T], enabled bool) {
+func (q *CoDelQueue[T]) enqueueIf(req *Request[T], enabled bool) {
 	now := q.nowNs()
 
 	req.codelqEnqueuedAtNs = now
@@ -216,42 +208,53 @@ func (q *CoDelQueue[T]) lockedEnqueueIf(req *Request[T], enabled bool) {
 		q.droppableLen++
 		q.droppable.insert(req)
 		if !enabled {
-			q.lockedDisable()
+			q.disable()
 			return
 		}
 		// droppableLen == 1 implies easing, so restart the interval
 		if q.dropNextNs == 0 || q.droppableLen == 1 {
 			// make sure we're all caught up
 			if q.dropNextNs > 0 {
-				q.lockedAdvance(now, func() bool { return false })
+				q.catchUpEasing(now)
 			}
-			q.dropNextNs = q.lockedControlLaw(now)
-			q.lockedArmDropTimer()
+			q.dropNextNs = q.controlLaw(now)
+			q.armDropTimer()
 		}
 	}
 }
 
-// lockedDisable tears down any active CoDel episode and returns the queue to
+// catchUpEasing applies the easing steps that came due while the
+// droppable queue was empty. Only count > 1 has anything to ease, and each
+// step lowers count by at least one, so this runs at most count-1 times no
+// matter how long the queue sat idle.
+func (q *CoDelQueue[T]) catchUpEasing(now int64) {
+	for q.count > 1 && now >= q.dropNextNs {
+		q.count = q.easeCount()
+		q.dropNextNs = q.controlLaw(q.dropNextNs)
+	}
+}
+
+// disable tears down any active CoDel episode and returns the queue to
 // idle so it behaves as a plain FIFO. Idempotent.
-func (q *CoDelQueue[T]) lockedDisable() {
+func (q *CoDelQueue[T]) disable() {
 	q.dropping = false
 	q.dropNextNs = 0
 	q.count = 1
 	q.stopDropTimer()
 }
 
-// lockedEnable re-seeds the control law and arms the drop timer if there is a
+// enable re-seeds the control law and arms the drop timer if there is a
 // droppable backlog and no episode is already armed. Idempotent.
-func (q *CoDelQueue[T]) lockedEnable() {
+func (q *CoDelQueue[T]) enable() {
 	if q.dropNextNs != 0 || q.droppableLen == 0 {
 		return
 	}
 	now := q.nowNs()
-	q.dropNextNs = q.lockedControlLaw(now)
-	q.lockedArmDropTimer()
+	q.dropNextNs = q.controlLaw(now)
+	q.armDropTimer()
 }
 
-func (q *CoDelQueue[T]) lockedPeek() *Request[T] {
+func (q *CoDelQueue[T]) peek() *Request[T] {
 	first := q.queue.Front()
 	if first == nil {
 		return nil
@@ -259,17 +262,17 @@ func (q *CoDelQueue[T]) lockedPeek() *Request[T] {
 	return first.Value
 }
 
-func (q *CoDelQueue[T]) lockedFind(match func(T) bool) *Request[T] {
+func (q *CoDelQueue[T]) find(match func(T) bool) *Request[T] {
 	for e := q.queue.Front(); e != nil; e = e.Next() {
 		req := e.Value
 		if match(req.value) {
 			return req
 		}
 	}
-	return q.lockedPeek()
+	return q.peek()
 }
 
-func (q *CoDelQueue[T]) lockedRemove(r *Request[T]) {
+func (q *CoDelQueue[T]) remove(r *Request[T]) {
 	if r.codelqElem == nil {
 		return
 	}
@@ -280,11 +283,11 @@ func (q *CoDelQueue[T]) lockedRemove(r *Request[T]) {
 	}
 
 	if r.isDroppable() {
-		q.lockedRemoveDroppable(r)
+		q.removeDroppable(r)
 	}
 }
 
-func (q *CoDelQueue[T]) lockedRemoveDroppable(r *Request[T]) {
+func (q *CoDelQueue[T]) removeDroppable(r *Request[T]) {
 	q.droppableLen--
 	q.droppable.remove(r)
 	if q.droppableLen == 0 && q.dropping {
@@ -292,20 +295,20 @@ func (q *CoDelQueue[T]) lockedRemoveDroppable(r *Request[T]) {
 	}
 }
 
-func (q *CoDelQueue[T]) lockedDequeue(r *Request[T]) {
+func (q *CoDelQueue[T]) dequeue(r *Request[T]) {
 	// CoDel health check, measured at dequeue: if this request's queue-wait
 	// (now - enqueue) was under target, the system is healthy — leave the
 	// dropping state. Separate from the droppableLen==0 clear below.
-	if q.nowNs()-r.codelqEnqueuedAtNs < q.lockedTargetNs() {
+	if q.nowNs()-r.codelqEnqueuedAtNs < q.targetNs() {
 		q.dropping = false
 	}
-	q.lockedRemove(r)
+	q.remove(r)
 }
 
-// lockedFindLowestPriorityDroppable finds the least-important droppable
+// findLowestPriorityDroppable finds the least-important droppable
 // element in the queue — the oldest one at the highest numeric priority — or
 // nil if none exists. O(1) via the droppable priority index.
-func (q *CoDelQueue[T]) lockedFindLowestPriorityDroppable() *list.Element[*Request[T]] {
+func (q *CoDelQueue[T]) findLowestPriorityDroppable() *list.Element[*Request[T]] {
 	req := q.droppable.max()
 	if req == nil {
 		return nil
@@ -313,63 +316,63 @@ func (q *CoDelQueue[T]) lockedFindLowestPriorityDroppable() *list.Element[*Reque
 	return req.codelqElem
 }
 
-// lockedRunTimer runs the CoDel drop logic. It is invoked both by the backstop
+// runTimer runs the CoDel drop logic. It is invoked both by the backstop
 // timer and synchronously from the dequeue path, so shedding is driven
 // as slots free rather than waiting for the (possibly late) timer to fire.
-func (q *CoDelQueue[T]) lockedRunTimer(dropFn func() bool) {
-	q.lockedRunTimerLimited(dropFn, -1)
-}
-
-func (q *CoDelQueue[T]) lockedRunTimerLimited(dropFn func() bool, maxDrops int) {
+func (q *CoDelQueue[T]) runTimer(dropFn func() bool) {
 	now := q.nowNs()
 
 	// Paced work: only advance the drop/ease control law and re-arm when a drop
 	// is actually due. dropNextNs==0 means no episode is armed and none is due.
-	if q.dropNextNs == 0 || now < q.dropNextNs {
+	if q.dropNextNs == 0 {
+		return
+	}
+	if now < q.dropNextNs {
+		// The timer fired before the drop deadline, which can move later after
+		// the timer was armed (an enqueue re-seeds it). Re-arm for the current
+		// deadline without touching the health state, so a stalled pool still
+		// sheds without another Get or Put.
+		if q.droppableLen > 0 || q.count > 1 {
+			q.scheduleNextDrop()
+		}
 		return
 	}
 
-	q.lockedAdvanceLimited(now, dropFn, maxDrops)
+	q.advance(now, dropFn)
 
 	if q.droppableLen > 0 || q.count > 1 {
-		q.lockedArmDropTimer()
+		q.armDropTimer()
 	} else {
 		q.dropNextNs = 0
 	}
 }
 
-// lockedAdvance runs the clock-driven core of the CoDel control law: it sheds
+// advance runs the clock-driven core of the CoDel control law: it sheds
 // every request that is due (now >= dropNextNs) while dropping, ramping count,
 // then eases count back down while healthy. Every action is gated on the fresh
 // `now`, so calling it is idempotent and safe outside the timer — the dequeue
 // path invokes it to shed stale requests in real time rather than
 // waiting on the possibly-late backstop timer. It does NOT arm/disarm the timer.
-func (q *CoDelQueue[T]) lockedAdvance(now int64, dropFn func() bool) {
-	q.lockedAdvanceLimited(now, dropFn, -1)
-}
-
-func (q *CoDelQueue[T]) lockedAdvanceLimited(now int64, dropFn func() bool, maxDrops int) {
-	drops := 0
+func (q *CoDelQueue[T]) advance(now int64, dropFn func() bool) {
 	// Step the control law per interval while a drop is due AND there is still
 	// work to do: either a droppable backlog to shed, or an elevated count that
 	// must ease back to 1. The count>1 term is essential for recovery — once the
 	// queue drains (droppableLen==0) the ease branch still needs to run to decay
 	// count and end the episode, otherwise the queue never returns to healthy.
-	for now >= q.dropNextNs && (q.droppableLen > 0 || q.count > 1) && (maxDrops < 0 || drops < maxDrops) {
+	for now >= q.dropNextNs && (q.droppableLen > 0 || q.count > 1) {
 		// Dropping: actively shed load.
 		dropped := false
 		if q.dropping {
 			dropped = dropFn()
 			if dropped {
-				drops++
 				q.count++
-				q.dropNextNs = q.lockedControlLaw(q.dropNextNs)
+				q.dropNextNs = q.controlLaw(q.dropNextNs)
 			}
 		}
 		if !dropped {
 			// System is healthy this interval — continue easing down.
-			q.count = q.lockedEaseCount()
-			q.dropNextNs = q.lockedControlLaw(q.dropNextNs)
+			q.count = q.easeCount()
+			q.dropNextNs = q.controlLaw(q.dropNextNs)
 		}
 
 		q.dropping = false
@@ -377,17 +380,17 @@ func (q *CoDelQueue[T]) lockedAdvanceLimited(now int64, dropFn func() bool, maxD
 		// If a request arrived before the end of the interval then it is a
 		// candidate for dropping.
 		if q.droppableLen > 0 {
-			if first := q.lockedPeek(); first != nil && first.codelqEnqueuedAtNs < q.dropNextNs {
+			if first := q.peek(); first != nil && first.codelqEnqueuedAtNs < q.dropNextNs {
 				q.dropping = true
 			}
 		}
 	}
 }
 
-// lockedEaseCount returns the next drop count during easing:
+// easeCount returns the next drop count during easing:
 // count -= floor(log_base(count) / base), floored at 1. A larger base yields a
 // smaller step (gentler ease-out); base defaults to 3 when unset or <= 1.
-func (q *CoDelQueue[T]) lockedEaseCount() int {
+func (q *CoDelQueue[T]) easeCount() int {
 	base := 3.0
 	if q.cfg.EasingLogBase != nil {
 		base = q.cfg.EasingLogBase()
@@ -399,15 +402,15 @@ func (q *CoDelQueue[T]) lockedEaseCount() int {
 	return max(q.count-max(step, 1), 1)
 }
 
-// lockedControlLaw computes the next drop time. The interval shrinks in
+// controlLaw computes the next drop time. The interval shrinks in
 // inverse proportion to count^exponent, exploiting the non-linear
 // relationship between drop rate and throughput to achieve linear change
 // in throughput.
-func (q *CoDelQueue[T]) lockedControlLaw(t int64) int64 {
-	return t + q.lockedCurrentInterval()
+func (q *CoDelQueue[T]) controlLaw(t int64) int64 {
+	return t + q.currentInterval()
 }
 
-func (q *CoDelQueue[T]) lockedTargetNs() int64 {
+func (q *CoDelQueue[T]) targetNs() int64 {
 	if q.count == 1 && q.cfg.InitialTargetNs != nil {
 		if target := q.cfg.InitialTargetNs(); target > 0 {
 			return target
@@ -419,7 +422,7 @@ func (q *CoDelQueue[T]) lockedTargetNs() int64 {
 // The interval is compressed whenever count > 1 — both in the dropping state
 // and during easing (!dropping, count > 1), so that the ease-out timer fires
 // at progressively longer intervals as the count decays toward 1.
-func (q *CoDelQueue[T]) lockedCurrentInterval() int64 {
+func (q *CoDelQueue[T]) currentInterval() int64 {
 	interval := q.cfg.IntervalNs()
 	if q.count <= 1 {
 		if q.cfg.InitialIntervalNs != nil {
@@ -431,14 +434,18 @@ func (q *CoDelQueue[T]) lockedCurrentInterval() int64 {
 	}
 	exp := q.cfg.Exponent()
 	result := int64(float64(interval) / math.Pow(float64(q.count), exp))
-	// Floor of 1ns ensures lockedControlLaw always makes forward progress.
+	// Floor of 1ns ensures controlLaw always makes forward progress.
 	return max(result, 1)
 }
 
-func (q *CoDelQueue[T]) lockedArmDropTimer() {
+func (q *CoDelQueue[T]) armDropTimer() {
 	// Mark the episode active for this armed interval; the next timer fire
 	// re-evaluates health.
 	q.dropping = q.droppableLen > 0
+	q.scheduleNextDrop()
+}
+
+func (q *CoDelQueue[T]) scheduleNextDrop() {
 	delay := max(q.dropNextNs-q.nowNs(), q.cfg.MinDropDelayNs())
 	q.scheduleDropTimer(delay)
 }

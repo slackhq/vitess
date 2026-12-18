@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -336,11 +337,7 @@ func (tsv *TabletServer) TabletType() topodatapb.TabletType {
 	if tsv.sm == nil {
 		return topodatapb.TabletType_UNKNOWN
 	}
-	target := tsv.sm.Target()
-	if target == nil {
-		return topodatapb.TabletType_UNKNOWN
-	}
-	return target.TabletType
+	return topodatapb.TabletType(tsv.sm.tabletType.Load())
 }
 
 // LogError satisfies tabletenv.Env.
@@ -607,6 +604,8 @@ func (tsv *TabletServer) begin(
 	return
 }
 
+// getPriorityFromOptions returns the priority used by the tx throttler. Load
+// shedding uses its own per-pool defaults.
 func (tsv *TabletServer) getPriorityFromOptions(options *querypb.ExecuteOptions) int {
 	return priorityFromOptions(options, tsv.config.TxThrottlerDefaultPriority)
 }
@@ -1647,15 +1646,12 @@ func (tsv *TabletServer) convertAndLogError(ctx context.Context, sql string, bin
 	}
 
 	logMethod := log.Errorf
-	// Avoid expensive query and bind-variable formatting for potentially-high-volume, expected errors.
-	skipQueryString := false
 	// Suppress or demote some errors in logs.
 	switch errCode {
 	case vtrpcpb.Code_FAILED_PRECONDITION, vtrpcpb.Code_ALREADY_EXISTS:
 		logMethod = nil
 	case vtrpcpb.Code_RESOURCE_EXHAUSTED:
 		logMethod = logPoolFull.Errorf
-		skipQueryString = true
 	case vtrpcpb.Code_ABORTED:
 		logMethod = log.Warningf
 	case vtrpcpb.Code_INVALID_ARGUMENT, vtrpcpb.Code_DEADLINE_EXCEEDED:
@@ -1687,18 +1683,12 @@ func (tsv *TabletServer) convertAndLogError(ctx context.Context, sql string, bin
 				message = fmt.Sprintf("%s (errno %d) (sqlstate %s)%s: %s", sqlErr.Message, errnum, sqlState, callerID, queryAsString(sql, bindVariables, tsv.Config().SanitizeLogMessages, true, tsv.env.Parser()))
 			}
 		}
-	} else if skipQueryString {
-		if logMethod != nil {
-			message = fmt.Sprintf("%v%s", err, callerID)
-		}
+	} else if errCode == vtrpcpb.Code_RESOURCE_EXHAUSTED && (errors.Is(err, errLoadShed) || errors.Is(err, errDMLLoadShed)) {
+		message = fmt.Sprintf("%v%s", err, callerID)
 	} else {
 		err = vterrors.Errorf(errCode, "%v%s", err.Error(), callerID)
 		if logMethod != nil {
-			if skipQueryString {
-				message = fmt.Sprintf("%v", err)
-			} else {
-				message = fmt.Sprintf("%v: %v", err, queryAsString(sql, bindVariables, tsv.Config().SanitizeLogMessages, true, tsv.env.Parser()))
-			}
+			message = fmt.Sprintf("%v: %v", err, queryAsString(sql, bindVariables, tsv.Config().SanitizeLogMessages, true, tsv.env.Parser()))
 		}
 	}
 

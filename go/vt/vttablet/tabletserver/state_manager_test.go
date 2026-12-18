@@ -68,6 +68,42 @@ func TestStateManagerStateByName(t *testing.T) {
 	assert.Equal(t, "NOT_SERVING", sm.IsServingString())
 }
 
+func TestStateManagerTabletType(t *testing.T) {
+	tsv := &TabletServer{config: tabletenv.NewDefaultConfig()}
+	assert.Equal(t, topodatapb.TabletType_UNKNOWN, tsv.TabletType())
+	tsv.sm = &stateManager{}
+	assert.Equal(t, topodatapb.TabletType_UNKNOWN, tsv.TabletType())
+	tsv.sm.Init(tsv, &querypb.Target{TabletType: topodatapb.TabletType_REPLICA})
+	assert.Equal(t, topodatapb.TabletType_REPLICA, tsv.TabletType())
+
+	sm := newTestStateManager()
+	defer sm.StopService()
+	tsv.sm = sm
+	for _, tabletType := range []topodatapb.TabletType{
+		topodatapb.TabletType_REPLICA,
+		topodatapb.TabletType_PRIMARY,
+		topodatapb.TabletType_REPLICA,
+	} {
+		require.NoError(t, sm.SetServingType(tabletType, testNow, StateServing, ""))
+		assert.Equal(t, tabletType, tsv.TabletType())
+	}
+
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	result := make(chan topodatapb.TabletType, 1)
+	go func() { result <- tsv.TabletType() }()
+	var got topodatapb.TabletType
+	require.Eventually(t, func() bool {
+		select {
+		case got = <-result:
+			return true
+		default:
+			return false
+		}
+	}, time.Second, time.Millisecond, "TabletType blocked while stateManager.mu was held")
+	assert.Equal(t, topodatapb.TabletType_REPLICA, got)
+}
+
 func TestStateManagerServePrimary(t *testing.T) {
 	sm := newTestStateManager()
 	defer sm.StopService()
