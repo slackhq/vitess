@@ -231,6 +231,8 @@ func registerTabletEnvFlags(fs *pflag.FlagSet) {
 
 	registerLoadshedFlags(fs, "oltp-read", &currentConfig.LoadshedOltpRead, defaultConfig.LoadshedOltpRead)
 	fs.IntVar(&currentConfig.LoadshedOltpReadDefaultPriority, "loadshed-oltp-read-default-priority", defaultConfig.LoadshedOltpReadDefaultPriority, "Default priority assigned to OLTP reads that lack priority information.")
+	registerLoadshedFlags(fs, "olap-read", &currentConfig.LoadshedOlapRead, defaultConfig.LoadshedOlapRead)
+	fs.IntVar(&currentConfig.LoadshedOlapReadDefaultPriority, "loadshed-olap-read-default-priority", defaultConfig.LoadshedOlapReadDefaultPriority, "Default priority assigned to OLAP reads that lack priority information.")
 	registerLoadshedFlags(fs, "tx", &currentConfig.LoadshedTx, defaultConfig.LoadshedTx)
 	fs.IntVar(&currentConfig.LoadshedTxDefaultPriority, "loadshed-tx-default-priority", defaultConfig.LoadshedTxDefaultPriority, "Default priority assigned to transactions and reserved connections that lack priority information. Independent of --tx-throttler-default-priority.")
 }
@@ -239,7 +241,11 @@ func registerLoadshedFlags(fs *pflag.FlagSet, pool string, cfg *LoadshedConfig, 
 	if cfg.Mode == "" {
 		cfg.Mode = defaultCfg.Mode
 	}
-	fs.Var(&cfg.Mode, "loadshed-"+pool+"-mode", "Load shedding mode for the "+pool+" pool: off, shadow, enabled, or enabled-replicas.")
+	modeHelp := "Load shedding mode for the " + pool + " pool: off, shadow, enabled, or enabled-replicas."
+	if pool == "olap-read" {
+		modeHelp += " When shedding is enabled on a tablet, Snake replaces the stream pool's waiter cap."
+	}
+	fs.Var(&cfg.Mode, "loadshed-"+pool+"-mode", modeHelp)
 	fs.DurationVar(&cfg.Target, "loadshed-"+pool+"-target", defaultCfg.Target, "CoDel target delay for the "+pool+" load shedder.")
 	fs.DurationVar(&cfg.InitialTarget, "loadshed-"+pool+"-initial-target", defaultCfg.InitialTarget, "Initial CoDel target delay for the "+pool+" load shedder. 0 uses its normal target.")
 	fs.Float64Var(&cfg.IntervalRatio, "loadshed-"+pool+"-interval-ratio", defaultCfg.IntervalRatio, "CoDel observation interval for the "+pool+" load shedder, as a multiple of its target.")
@@ -418,6 +424,8 @@ type TabletConfig struct {
 
 	LoadshedOltpRead                LoadshedConfig `json:"-"`
 	LoadshedOltpReadDefaultPriority int            `json:"-"`
+	LoadshedOlapRead                LoadshedConfig `json:"-"`
+	LoadshedOlapReadDefaultPriority int            `json:"-"`
 	LoadshedTx                      LoadshedConfig `json:"-"`
 	LoadshedTxDefaultPriority       int            `json:"-"`
 }
@@ -486,6 +494,8 @@ func (c *TabletConfig) LoadshedConfig(poolName string) *LoadshedConfig {
 		switch poolName {
 		case "ConnPool":
 			config = &c.LoadshedOltpRead
+		case "StreamConnPool":
+			config = &c.LoadshedOlapRead
 		case "TransactionPool", "FoundRowsPool":
 			config = &c.LoadshedTx
 		}
@@ -1130,6 +1140,9 @@ func (c *TabletConfig) Clone() *TabletConfig {
 	if tc.LoadshedOltpRead.mu != nil {
 		tc.LoadshedOltpRead.mu = &sync.RWMutex{}
 	}
+	if tc.LoadshedOlapRead.mu != nil {
+		tc.LoadshedOlapRead.mu = &sync.RWMutex{}
+	}
 	if tc.LoadshedTx.mu != nil {
 		tc.LoadshedTx.mu = &sync.RWMutex{}
 	}
@@ -1139,6 +1152,7 @@ func (c *TabletConfig) Clone() *TabletConfig {
 func (c *TabletConfig) lockLoadshedConfigs() func() {
 	mus := []*sync.RWMutex{
 		c.LoadshedOltpRead.mu,
+		c.LoadshedOlapRead.mu,
 		c.LoadshedTx.mu,
 	}
 	for _, mu := range mus {
@@ -1159,6 +1173,9 @@ func (c *TabletConfig) lockLoadshedConfigs() func() {
 func (c *TabletConfig) InitLoadshedConfig() {
 	if c.LoadshedOltpRead.mu == nil {
 		c.LoadshedOltpRead.mu = &sync.RWMutex{}
+	}
+	if c.LoadshedOlapRead.mu == nil {
+		c.LoadshedOlapRead.mu = &sync.RWMutex{}
 	}
 	if c.LoadshedTx.mu == nil {
 		c.LoadshedTx.mu = &sync.RWMutex{}
@@ -1204,6 +1221,9 @@ func (c *TabletConfig) Verify() error {
 	if v := c.LoadshedOltpReadDefaultPriority; !loadshed.IsValidPriority(v) {
 		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--loadshed-oltp-read-default-priority must be >= 0 and <= 100 (specified value: %d)", v)
 	}
+	if v := c.LoadshedOlapReadDefaultPriority; !loadshed.IsValidPriority(v) {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--loadshed-olap-read-default-priority must be >= 0 and <= 100 (specified value: %d)", v)
+	}
 	if v := c.LoadshedTxDefaultPriority; !loadshed.IsValidPriority(v) {
 		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--loadshed-tx-default-priority must be >= 0 and <= 100 (specified value: %d)", v)
 	}
@@ -1234,6 +1254,7 @@ func (c *TabletConfig) verifyLoadshedConfig() error {
 		config *LoadshedConfig
 	}{
 		{name: "loadshed-oltp-read", config: &c.LoadshedOltpRead},
+		{name: "loadshed-olap-read", config: &c.LoadshedOlapRead},
 		{name: "loadshed-tx", config: &c.LoadshedTx},
 	} {
 		if err := validateLoadshedConfig(value.config.Target, value.config.InitialTarget, value.config.IntervalRatio); err != nil {
@@ -1449,6 +1470,8 @@ var defaultConfig = TabletConfig{
 
 	LoadshedOltpRead:                defaultLoadshedConfig(5 * time.Millisecond),
 	LoadshedOltpReadDefaultPriority: sqlparser.MaxPriorityValue,
+	LoadshedOlapRead:                defaultLoadshedConfig(8 * time.Millisecond),
+	LoadshedOlapReadDefaultPriority: sqlparser.MaxPriorityValue,
 	LoadshedTx:                      defaultLoadshedConfig(20 * time.Millisecond),
 	LoadshedTxDefaultPriority:       sqlparser.MaxPriorityValue,
 }
