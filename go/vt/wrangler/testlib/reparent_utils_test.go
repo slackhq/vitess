@@ -168,7 +168,8 @@ func TestReparentTablet(t *testing.T) {
 		"STOP REPLICA",
 		"FAKE SET SOURCE",
 		"START REPLICA",
-		"STOP REPLICA",
+		// The source is unchanged, so only the IO thread is restarted.
+		"STOP REPLICA IO_THREAD",
 		"START REPLICA",
 	}
 	replica.StartActionLoop(t, wr)
@@ -230,8 +231,9 @@ func TestSetReplicationSource(t *testing.T) {
 			"STOP REPLICA",
 			"FAKE SET SOURCE",
 			"START REPLICA",
+			// The source is unchanged, so only the IO thread is stopped before START REPLICA.
+			"STOP REPLICA IO_THREAD",
 			// We stop and reset the replication parameters because of relay log issues.
-			"STOP REPLICA",
 			"STOP REPLICA",
 			"RESET REPLICA",
 			"START REPLICA",
