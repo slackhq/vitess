@@ -1952,7 +1952,7 @@ func TestConvertAndLogResourceExhaustedPreservesPrebuiltError(t *testing.T) {
 	srvTopoCounts := stats.NewCountersWithSingleLabel("", "Resilient srvtopo server operations", "type")
 	tsv := NewTabletServer(ctx, vtenv.NewTestEnv(), "TabletServerTest", cfg, memorytopo.NewServer(ctx, ""), &topodatapb.TabletAlias{}, srvTopoCounts)
 
-	for _, shedErr := range []error{errLoadShed, errDMLLoadShed} {
+	for _, shedErr := range []error{errLoadShed, errTxPoolLoadShed} {
 		t.Run(shedErr.Error(), func(t *testing.T) {
 			err := tsv.convertAndLogError(
 				ctx,

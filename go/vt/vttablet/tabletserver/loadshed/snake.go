@@ -17,7 +17,7 @@ limitations under the License.
 package loadshed
 
 import (
-	"strconv"
+	"fmt"
 	"sync/atomic"
 	"time"
 
@@ -49,19 +49,9 @@ type (
 		clockFunc           func() int64
 		length              atomic.Int64
 
-		shedCount atomic.Int64
-		// shedByPriority breaks shedCount down by the shed request's priority label
-		// ("0" undroppable, "1" most important .. "100" least), so operators can
-		// see whether the queue is correctly shedding low-priority traffic first
-		// rather than eating high-priority requests. Nil until PublishStats
-		// registers it (tests build a Snake without it); the shed path nil-checks.
-		// Its sum equals shedCount.
-		shedByPriority *stats.CountersWithMultiLabels
-		// acquireByPriority counts every enqueue, labeled by the same caller
-		// priority as shedByPriority, so shed rate per priority class can be
-		// computed exactly (shedByPriority / acquireByPriority) rather than from
-		// assumed offered-load weights. Nil until PublishStats registers it.
-		acquireByPriority *stats.CountersWithMultiLabels
+		shedCount        atomic.Int64
+		shedByPriority   priorityCounters
+		queuedByPriority priorityCounters
 
 		sojourn      *stats.Histogram
 		queueLen     *stats.Histogram
@@ -94,6 +84,9 @@ func defaultClock() int64 {
 }
 
 func NewSnake[T any](cfg SnakeConfig) *Snake[T] {
+	if !IsValidPriority(cfg.DefaultPriority) {
+		panic(fmt.Sprintf("invalid Snake default priority: %d", cfg.DefaultPriority))
+	}
 	s := &Snake[T]{
 		cfg:          cfg,
 		clockFunc:    defaultClock,
@@ -123,12 +116,12 @@ func (s *Snake[T]) EnqueueExisting(value T, priority int) (*Request[T], []T) {
 	return s.enqueue(value, priority, false)
 }
 
-func (s *Snake[T]) enqueue(value T, priority int, recordAcquire bool) (*Request[T], []T) {
+func (s *Snake[T]) enqueue(value T, priority int, recordQueued bool) (*Request[T], []T) {
 	if !IsValidPriority(priority) {
 		priority = s.cfg.DefaultPriority
 	}
-	if recordAcquire && s.acquireByPriority != nil {
-		s.acquireByPriority.Add([]string{strconv.Itoa(priority)}, 1)
+	if recordQueued {
+		s.queuedByPriority[priority].Add(1)
 	}
 	req := newRequest(value, priority)
 	s.q.enqueueIf(req, s.loadsheddingAllowed())
@@ -303,9 +296,7 @@ func (s *Snake[T]) droppedValues(requests []*Request[T]) []T {
 	for i, req := range requests {
 		s.length.Add(-1)
 		s.shedCount.Add(1)
-		if s.shedByPriority != nil {
-			s.shedByPriority.Add([]string{strconv.Itoa(req.priority)}, 1)
-		}
+		s.shedByPriority[req.priority].Add(1)
 		values[i] = req.value
 		var zero T
 		req.value = zero

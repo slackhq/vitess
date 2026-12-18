@@ -29,6 +29,7 @@ import (
 // O(1) instead of an O(n) list scan.
 const (
 	numPriorityBuckets = sqlparser.MaxPriorityValue
+	_                  = uint(64*len(droppableIndex[struct{}]{}.occ) - numPriorityBuckets)
 )
 
 // droppableIndex indexes the droppable requests currently in the CoDel queue by
