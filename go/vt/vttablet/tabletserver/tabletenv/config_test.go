@@ -353,6 +353,7 @@ func TestLoadshedConfigDefaultsOff(t *testing.T) {
 	assert.NotZero(t, cfg.LoadshedOltpRead.TargetValue())
 	assert.NotZero(t, cfg.LoadshedOlapRead.TargetValue())
 	assert.NotZero(t, cfg.LoadshedTx.TargetValue())
+	assert.Equal(t, sqlparser.MaxPriorityValue, cfg.LoadshedTxDefaultPriority)
 	assert.Equal(t, sqlparser.MaxPriorityValue, cfg.LoadshedOltpReadDefaultPriority)
 	assert.Equal(t, sqlparser.MaxPriorityValue, cfg.LoadshedOlapReadDefaultPriority)
 }
@@ -587,6 +588,8 @@ func TestLoadshedFlagsAreIndependentPerPool(t *testing.T) {
 	require.NoError(t, fs.Set("loadshed-olap-read-target", "9ms"))
 	require.NoError(t, fs.Set("loadshed-tx-target", "11ms"))
 	require.NoError(t, fs.Set("loadshed-tx-initial-target", "23ms"))
+	require.NoError(t, fs.Set("loadshed-tx-default-priority", "29"))
+	require.NoError(t, fs.Set("tx-throttler-default-priority", "0"))
 
 	assert.Equal(t, LoadshedModeEnabledReplicas, currentConfig.LoadshedOltpRead.Mode)
 	assert.Equal(t, 17, currentConfig.LoadshedOltpReadDefaultPriority)
@@ -598,6 +601,9 @@ func TestLoadshedFlagsAreIndependentPerPool(t *testing.T) {
 	assert.Equal(t, LoadshedModeOff, currentConfig.LoadshedTx.Mode)
 	assert.Equal(t, 11*time.Millisecond, currentConfig.LoadshedTx.Target)
 	assert.Equal(t, 23*time.Millisecond, currentConfig.LoadshedTx.InitialTarget)
+	assert.Equal(t, 29, currentConfig.LoadshedTxDefaultPriority)
+	assert.Equal(t, 0, currentConfig.TxThrottlerDefaultPriority)
+	assert.NoError(t, currentConfig.Verify())
 }
 
 func TestAdmissionFlags(t *testing.T) {
@@ -793,12 +799,32 @@ func TestVerifyLoadshedPriorities(t *testing.T) {
 				cfg.TxThrottlerDefaultPriority = sqlparser.MaxPriorityValue + 1
 			},
 		},
+		{
+			name: "negative loadshed transaction priority",
+			mutate: func(cfg *TabletConfig) {
+				cfg.LoadshedTxDefaultPriority = -1
+			},
+		},
+		{
+			name: "loadshed transaction priority above maximum",
+			mutate: func(cfg *TabletConfig) {
+				cfg.LoadshedTxDefaultPriority = sqlparser.MaxPriorityValue + 1
+			},
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			cfg := NewDefaultConfig()
 			test.mutate(cfg)
 			require.Error(t, cfg.Verify())
 		})
+	}
+}
+
+func TestVerifyAcceptsLoadshedTxDefaultPriorityBounds(t *testing.T) {
+	for _, priority := range []int{loadshed.PriorityUndroppable, sqlparser.MaxPriorityValue} {
+		cfg := NewDefaultConfig()
+		cfg.LoadshedTxDefaultPriority = priority
+		assert.NoError(t, cfg.Verify(), "priority %d", priority)
 	}
 }
 

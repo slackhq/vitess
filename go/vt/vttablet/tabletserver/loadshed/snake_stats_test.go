@@ -68,7 +68,6 @@ func newStatsTestSnake() (*Snake[string], *testClock, *fakeExporter) {
 	cfg.CoDel.MinDropDelayNs = func() int64 { return 1 }
 	snake := NewSnake[string](cfg)
 	snake.clockFunc = clock.nowFunc
-	snake.q.nowNs = clock.nowFunc
 	exporter := newFakeExporter()
 	PublishStats(exporter, "SnakeTest", snake)
 	return snake, clock, exporter
