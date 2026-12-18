@@ -22,6 +22,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -58,8 +59,8 @@ func (e *fakeWaitlistStatsExporter) NewCounterFunc(string, string, func() int64)
 	return nil
 }
 
-func (e *fakeWaitlistStatsExporter) NewCountersWithMultiLabels(_ string, help string, labels []string) *stats.CountersWithMultiLabels {
-	return stats.NewCountersWithMultiLabels("", help, labels)
+func (e *fakeWaitlistStatsExporter) NewCountersFuncWithMultiLabels(_ string, help string, labels []string, sample func() map[string]int64) *stats.CountersFuncWithMultiLabels {
+	return stats.NewCountersFuncWithMultiLabels("", help, labels, sample)
 }
 
 func (e *fakeWaitlistStatsExporter) NewHistogram(_ string, help string, cutoffs []int64) *stats.Histogram {
@@ -67,19 +68,25 @@ func (e *fakeWaitlistStatsExporter) NewHistogram(_ string, help string, cutoffs 
 }
 
 type testPoolConfig struct {
-	minDropDelay time.Duration
+	minDropDelay    time.Duration
+	initialInterval time.Duration
+	mode            func() loadshed.Mode
 }
 
 func (c testPoolConfig) LoadshedConfig(string) loadshed.SnakeConfig {
+	mode := c.mode
+	if mode == nil {
+		mode = func() loadshed.Mode { return loadshed.ModeEnabled }
+	}
 	minDropDelay := c.minDropDelay
 	if minDropDelay == 0 {
 		minDropDelay = time.Millisecond
 	}
 	return loadshed.SnakeConfig{
-		Mode: func() loadshed.Mode { return loadshed.ModeEnabled },
+		Mode: mode,
 		CoDel: loadshed.CoDelConfig{
 			IntervalNs:        func() int64 { return time.Millisecond.Nanoseconds() },
-			InitialIntervalNs: func() int64 { return time.Millisecond.Nanoseconds() },
+			InitialIntervalNs: func() int64 { return c.initialInterval.Nanoseconds() },
 			TargetNs:          func() int64 { return time.Millisecond.Nanoseconds() },
 			InitialTargetNs:   func() int64 { return time.Millisecond.Nanoseconds() },
 			Exponent:          func() float64 { return 1 },
@@ -486,43 +493,49 @@ func TestWaitlistShedsQueuedRequests(t *testing.T) {
 }
 
 func TestWaitlistShedsLowestPrioritiesAndPreservesUndroppable(t *testing.T) {
-	type result struct {
-		priority int
-		err      error
-	}
+	synctest.Test(t, func(t *testing.T) {
+		type result struct {
+			priority int
+			err      error
+		}
 
-	wl := waitlist[*TestConn]{}
-	wl.init("ConnPool", testPoolConfig{minDropDelay: time.Second})
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	results := make(chan result, 7)
-	for _, priority := range []int{0, 20, 40, 60, 70, 80, 100} {
-		go func() {
-			_, err := wl.waitForConn(ctx, nil, make(chan struct{}), 0, priority, false)
-			results <- result{priority: priority, err: err}
-		}()
-	}
-	require.Eventually(t, func() bool {
-		return wl.numWaiting() == 7
-	}, time.Second, time.Millisecond)
+		wl := waitlist[*TestConn]{}
+		wl.init("ConnPool", testPoolConfig{initialInterval: time.Second})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		results := make(chan result, 7)
+		for _, priority := range []int{0, 20, 40, 60, 70, 80, 100} {
+			go func() {
+				_, err := wl.waitForConn(ctx, nil, make(chan struct{}), 0, priority, false)
+				results <- result{priority: priority, err: err}
+			}()
+		}
+		synctest.Wait()
+		require.Equal(t, 7, wl.numWaiting())
 
-	time.Sleep(2 * time.Millisecond)
-	wl.runDropTimer()
+		deadline := time.NewTimer(2 * time.Second)
+		defer deadline.Stop()
+		dropped := make([]int, 0, 2)
+		for range 2 {
+			select {
+			case result := <-results:
+				require.ErrorIs(t, result.err, ErrPoolLoadShed)
+				dropped = append(dropped, result.priority)
+			case <-deadline.C:
+				t.Fatal("timed out waiting for Snake to shed two waiters")
+			}
+		}
+		require.ElementsMatch(t, []int{80, 100}, dropped)
 
-	dropped := make([]int, 0, 2)
-	for range 2 {
-		result := <-results
-		require.ErrorIs(t, result.err, ErrPoolLoadShed)
-		dropped = append(dropped, result.priority)
-	}
-	assert.ElementsMatch(t, []int{80, 100}, dropped)
-
-	cancel()
-	for range 5 {
-		result := <-results
-		assert.ErrorIs(t, result.err, context.Canceled)
-	}
-	assert.Zero(t, wl.numWaiting())
+		cancel()
+		synctest.Wait()
+		require.Len(t, results, 5)
+		for range 5 {
+			result := <-results
+			assert.ErrorIs(t, result.err, context.Canceled, "priority %d", result.priority)
+		}
+		assert.Zero(t, wl.numWaiting())
+	})
 }
 
 func TestWaitlistDropTimerAndCancellationRace(t *testing.T) {
@@ -606,6 +619,47 @@ func TestWaitlistMovesQueuedRequestsBetweenLegacyAndSnake(t *testing.T) {
 	close(poolClose)
 	for range 3 {
 		assert.ErrorIs(t, <-errs, ErrConnPoolClosed)
+	}
+}
+
+func TestWaitlistModeSnapshot(t *testing.T) {
+	for _, timer := range []struct {
+		name string
+		run  func(*waitlist[*TestConn])
+	}{
+		{"drop", (*waitlist[*TestConn]).runDropTimer},
+		{"shadow", (*waitlist[*TestConn]).runShadowTimer},
+	} {
+		t.Run(timer.name, func(t *testing.T) {
+			desired := loadshed.ModeOff
+			reads := 0
+			config := testPoolConfig{mode: func() loadshed.Mode {
+				reads++
+				mode := desired
+				if mode == loadshed.ModeShadow {
+					desired = loadshed.ModeOff
+				}
+				return mode
+			}}
+			wl := waitlist[*TestConn]{}
+			wl.init("ConnPool", config)
+			wl.list.PushBack(waiter[*TestConn]{})
+
+			desired = loadshed.ModeShadow
+			reads = 0
+			timer.run(&wl)
+			assert.Equal(t, 1, reads)
+			assert.Equal(t, loadshed.ModeShadow, wl.activeMode)
+			assert.Equal(t, 1, wl.snake.Len())
+			assert.Zero(t, wl.list.Len())
+
+			reads = 0
+			timer.run(&wl)
+			assert.Equal(t, 1, reads)
+			assert.Equal(t, loadshed.ModeOff, wl.activeMode)
+			assert.Zero(t, wl.snake.Len())
+			assert.Equal(t, 1, wl.list.Len())
+		})
 	}
 }
 

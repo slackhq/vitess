@@ -17,6 +17,8 @@ limitations under the License.
 package loadshed
 
 import (
+	"context"
+
 	"vitess.io/vitess/go/list"
 	"vitess.io/vitess/go/vt/sqlparser"
 )
@@ -41,6 +43,16 @@ type (
 // PriorityUndroppable is a sentinel priority indicating a request that must
 // never be dropped by CoDel.
 const PriorityUndroppable = 0
+
+type undroppableKey struct{}
+
+func WithUndroppable(ctx context.Context) context.Context {
+	return context.WithValue(ctx, undroppableKey{}, true)
+}
+
+func IsUndroppable(ctx context.Context) bool {
+	return ctx.Value(undroppableKey{}) == true
+}
 
 func IsValidPriority(priority int) bool {
 	return priority >= PriorityUndroppable && priority <= sqlparser.MaxPriorityValue

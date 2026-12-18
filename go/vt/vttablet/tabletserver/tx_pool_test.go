@@ -336,7 +336,7 @@ func TestTxPoolUnlabeledBeginUsesLoadshedTxDefaultPriority(t *testing.T) {
 		case <-deadline:
 			t.Fatal("the unlabeled Begin was not shed")
 		}
-		require.ErrorIs(t, result.err, errDMLLoadShed)
+		require.ErrorIs(t, result.err, errTxPoolLoadShed)
 		if result.unlabeled {
 			break
 		}
@@ -356,7 +356,7 @@ func TestTxPoolUnlabeledBeginUndroppableWithZeroLoadshedTxDefault(t *testing.T) 
 	case result := <-waiters.results:
 		waiters.pending--
 		require.False(t, result.unlabeled, "the unlabeled Begin finished while the pool was saturated: %v", result.err)
-		require.ErrorIs(t, result.err, errDMLLoadShed)
+		require.ErrorIs(t, result.err, errTxPoolLoadShed)
 	case <-time.After(5 * time.Second):
 		t.Fatal("no priority-99 Begin was shed")
 	}
@@ -473,7 +473,7 @@ func TestTxPoolLoadShedPropagation(t *testing.T) {
 	for range 6 {
 		select {
 		case err := <-results:
-			if errors.Is(err, errDMLLoadShed) {
+			if errors.Is(err, errTxPoolLoadShed) {
 				cancel()
 				return
 			}
@@ -519,7 +519,7 @@ func TestTxPoolLocalRequestIsUndroppable(t *testing.T) {
 			if conn != nil {
 				conn.Release(tx.ConnRelease)
 			}
-			if errors.Is(err, errDMLLoadShed) {
+			if errors.Is(err, errTxPoolLoadShed) {
 				select {
 				case shed <- struct{}{}:
 				default:

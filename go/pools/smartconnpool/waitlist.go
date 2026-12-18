@@ -34,7 +34,7 @@ type PoolConfig interface {
 type waitlistStatsExporter interface {
 	Name() string
 	NewCounterFunc(name, help string, f func() int64) *stats.CounterFunc
-	NewCountersWithMultiLabels(name, help string, labels []string) *stats.CountersWithMultiLabels
+	NewCountersFuncWithMultiLabels(name, help string, labels []string, sample func() map[string]int64) *stats.CountersFuncWithMultiLabels
 	NewGaugesFuncWithMultiLabels(name, help string, labels []string, sample func() map[string]int64) *stats.GaugesFuncWithMultiLabels
 	NewHistogram(name, help string, cutoffs []int64) *stats.Histogram
 }
@@ -368,9 +368,10 @@ func (wl *waitlist[C]) transitionLocked() []*list.Element[waiter[C]] {
 		defer wl.transitioning.Store(false)
 	}
 
+	wl.activeMode = desiredMode
 	var dropped []*list.Element[waiter[C]]
 	switch {
-	case wl.activeMode == loadshed.ModeOff && desiredMode != loadshed.ModeOff:
+	case movesQueues && desiredMode != loadshed.ModeOff:
 		for elem := wl.list.Front(); elem != nil; {
 			next := elem.Next()
 			wl.list.Remove(elem)
@@ -378,12 +379,11 @@ func (wl *waitlist[C]) transitionLocked() []*list.Element[waiter[C]] {
 			dropped = append(dropped, newlyDropped...)
 			elem = next
 		}
-	case wl.activeMode != loadshed.ModeOff && desiredMode == loadshed.ModeOff:
+	case movesQueues:
 		for _, elem := range wl.snake.Drain() {
 			wl.list.PushBackValue(elem)
 		}
 	}
-	wl.activeMode = desiredMode
 	if desiredMode != loadshed.ModeEnabled {
 		wl.waiterCapOn.Store(true)
 	}
@@ -414,6 +414,7 @@ func (wl *waitlist[C]) init(poolName string, config PoolConfig) {
 	}
 	wl.waiterCapOn.Store(activeMode != loadshed.ModeEnabled)
 	wl.list.Init()
+	snakeConfig.Mode = func() loadshed.Mode { return wl.activeMode }
 	wl.snake = loadshed.NewSnake[*list.Element[waiter[C]]](snakeConfig)
 }
 

@@ -177,7 +177,7 @@ func (sf *StatefulConnectionPool) NewConn(ctx context.Context, options *querypb.
 	var conn *connpool.PooledConn
 	var err error
 	priority := priorityFromOptions(options, sf.env.Config().LoadshedTxDefaultPriority)
-	if tabletenv.IsLocalContext(ctx) {
+	if tabletenv.IsLocalContext(ctx) || loadshed.IsUndroppable(ctx) {
 		priority = loadshed.PriorityUndroppable
 	}
 
@@ -188,7 +188,7 @@ func (sf *StatefulConnectionPool) NewConn(ctx context.Context, options *querypb.
 	}
 	if err != nil {
 		if errors.Is(err, smartconnpool.ErrPoolLoadShed) {
-			return nil, errDMLLoadShed
+			return nil, errTxPoolLoadShed
 		}
 		return nil, err
 	}

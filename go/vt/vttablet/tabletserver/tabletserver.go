@@ -1214,7 +1214,7 @@ func (tsv *TabletServer) MessageAck(ctx context.Context, target *querypb.Target,
 	if err != nil {
 		return 0, err
 	}
-	count, err = tsv.execDML(ctx, target, func() (string, map[string]*querypb.BindVariable, error) {
+	count, err = tsv.execDML(loadshed.WithUndroppable(ctx), target, func() (string, map[string]*querypb.BindVariable, error) {
 		query, bv := querygen.GenerateAckQuery(sids)
 		return query, bv, nil
 	})
@@ -1255,9 +1255,7 @@ func (tsv *TabletServer) execDML(ctx context.Context, target *querypb.Target, qu
 		return 0, err
 	}
 
-	state, err := tsv.Begin(ctx, target, &querypb.ExecuteOptions{
-		Priority: strconv.Itoa(loadshed.PriorityUndroppable),
-	})
+	state, err := tsv.Begin(ctx, target, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -1683,7 +1681,7 @@ func (tsv *TabletServer) convertAndLogError(ctx context.Context, sql string, bin
 				message = fmt.Sprintf("%s (errno %d) (sqlstate %s)%s: %s", sqlErr.Message, errnum, sqlState, callerID, queryAsString(sql, bindVariables, tsv.Config().SanitizeLogMessages, true, tsv.env.Parser()))
 			}
 		}
-	} else if errCode == vtrpcpb.Code_RESOURCE_EXHAUSTED && (errors.Is(err, errLoadShed) || errors.Is(err, errDMLLoadShed)) {
+	} else if errCode == vtrpcpb.Code_RESOURCE_EXHAUSTED && (errors.Is(err, errLoadShed) || errors.Is(err, errTxPoolLoadShed)) {
 		message = fmt.Sprintf("%v%s", err, callerID)
 	} else {
 		err = vterrors.Errorf(errCode, "%v%s", err.Error(), callerID)

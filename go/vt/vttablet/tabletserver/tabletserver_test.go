@@ -1680,9 +1680,13 @@ func TestMessageAck(t *testing.T) {
 	assert.Contains(t, err.Error(), want)
 
 	db.AddQueryPattern("update msg set time_acked = .*", &sqltypes.Result{RowsAffected: 1})
+	tsv.config.TxThrottlerDefaultPriority = 37
+	throttler := &recordingTxThrottler{}
+	tsv.txThrottler = throttler
 	count, err := tsv.MessageAck(ctx, &target, "msg", ids)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, count)
+	assert.Equal(t, []int{37}, throttler.takePriorities())
 }
 
 func TestMessageAckIsUndroppable(t *testing.T) {
@@ -1732,7 +1736,7 @@ func TestMessageAckIsUndroppable(t *testing.T) {
 			if conn != nil {
 				conn.Release(tx.ConnRelease)
 			}
-			if errors.Is(err, errDMLLoadShed) {
+			if errors.Is(err, errTxPoolLoadShed) {
 				select {
 				case shed <- struct{}{}:
 				default:
@@ -2015,7 +2019,7 @@ func TestConvertAndLogResourceExhaustedPreservesPrebuiltError(t *testing.T) {
 	srvTopoCounts := stats.NewCountersWithSingleLabel("", "Resilient srvtopo server operations", "type")
 	tsv := NewTabletServer(ctx, vtenv.NewTestEnv(), "TabletServerTest", cfg, memorytopo.NewServer(ctx, ""), &topodatapb.TabletAlias{}, srvTopoCounts)
 
-	for _, shedErr := range []error{errLoadShed, errDMLLoadShed} {
+	for _, shedErr := range []error{errLoadShed, errTxPoolLoadShed} {
 		t.Run(shedErr.Error(), func(t *testing.T) {
 			err := tsv.convertAndLogError(
 				ctx,
