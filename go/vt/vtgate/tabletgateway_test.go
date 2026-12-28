@@ -111,7 +111,6 @@ func TestTabletGatewayLoadShed(t *testing.T) {
 		firstErr, alternateErr, wantErr     error
 		wantAlternateCalls, wantShedRetries int
 		wantRetriesShed                     int
-		maxShedAttempts                     *int
 		noAlternate, noBudget               bool
 		primary, rdonly                     bool
 		canceled                            bool
@@ -122,8 +121,6 @@ func TestTabletGatewayLoadShed(t *testing.T) {
 		{name: "no alternate", firstErr: shed, noAlternate: true, wantErr: shed},
 		{name: "no budget", firstErr: shed, noBudget: true, wantErr: shed},
 		{name: "repeated shed exhausts shed budget", firstErr: shed, alternateErr: shed, wantAlternateCalls: 1, wantShedRetries: 1, wantRetriesShed: 1, wantErr: shed},
-		{name: "shed retries disabled", firstErr: shed, maxShedAttempts: new(1), wantErr: shed},
-		{name: "shed retries bounded by general budget", firstErr: shed, alternateErr: shed, maxShedAttempts: new(4), wantAlternateCalls: 2, wantShedRetries: 2, wantRetriesShed: 2, wantErr: shed},
 		{name: "alternate unavailable uses remaining budget", firstErr: shed, alternateErr: unavailable, wantAlternateCalls: 2, wantShedRetries: 1, wantErr: unavailable},
 		{name: "generic resource exhausted", firstErr: generic, wantErr: generic},
 		{name: "primary", firstErr: shed, primary: true, wantErr: shed},
@@ -142,11 +139,6 @@ func TestTabletGatewayLoadShed(t *testing.T) {
 			tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "local")
 			defer tg.Close(ctx)
 			tg.retryCount = 2
-			if tc.maxShedAttempts != nil {
-				previous := loadShedMaxAttempts.Get()
-				t.Cleanup(func() { loadShedMaxAttempts.Set(previous) })
-				loadShedMaxAttempts.Set(*tc.maxShedAttempts)
-			}
 			if tc.noBudget {
 				tg.retryCount = 0
 			}

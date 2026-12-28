@@ -32,7 +32,6 @@ import (
 
 	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/stats"
-	"vitess.io/vitess/go/viperutil"
 	"vitess.io/vitess/go/vt/discovery"
 	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/logutil"
@@ -66,7 +65,6 @@ var (
 
 	logCollations = logutil.NewThrottledLogger("CollationInconsistent", 1*time.Minute)
 
-	loadShedMaxAttempts = viperutil.Configure("vtgate-load-shed-max-attempts", viperutil.Options[int]{Default: 2, Dynamic: true})
 	loadShedRetries     = stats.NewCountersWithMultiLabels("LoadShedRetries", "Tablet RPCs retried after pre-execution load shedding", []string{"Keyspace", "Shard", "TabletType"})
 	loadShedRetriesShed = stats.NewCountersWithMultiLabels("LoadShedRetriesShed", "Tablet RPCs retried after load shedding that were also shed", []string{"Keyspace", "Shard", "TabletType"})
 )
@@ -309,7 +307,7 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 	}
 
 	bufferedOnce := false
-	var shedRetries, maxShedRetries int
+	var shedRetries int
 	for i := 0; i < gw.retryCount+1; i++ {
 		// Check if we should buffer PRIMARY queries which failed due to an ongoing failover.
 		// Note: We only buffer once and only "!inTransaction" queries i.e.
@@ -435,10 +433,7 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 			if retryingShed {
 				loadShedRetriesShed.Add(shedLabels, 1)
 			}
-			if canRetry && shedRetries == 0 {
-				maxShedRetries = max(1, loadShedMaxAttempts.Get()) - 1
-			}
-			if shedRetries >= maxShedRetries {
+			if shedRetries >= 1 {
 				break
 			}
 		}
