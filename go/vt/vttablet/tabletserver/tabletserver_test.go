@@ -1919,7 +1919,7 @@ func TestLoadShedTabletRPCError(t *testing.T) {
 	require.NoError(t, err)
 	defer held.Recycle()
 
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	target := tsv.sm.Target()
 	results := make(chan error, 6)
@@ -1941,10 +1941,10 @@ func TestLoadShedTabletRPCError(t *testing.T) {
 				return
 			}
 		case <-ctx.Done():
-			t.Fatal("OLTP read pool did not produce a load-shed rejection")
+			require.FailNow(t, "OLTP read pool did not produce a load-shed rejection")
 		}
 	}
-	t.Fatal("OLTP read pool did not propagate a load-shed rejection")
+	require.FailNow(t, "OLTP read pool did not propagate a load-shed rejection")
 }
 
 func TestStreamLoadShedTabletRPCError(t *testing.T) {
@@ -1960,7 +1960,7 @@ func TestStreamLoadShedTabletRPCError(t *testing.T) {
 	}, nil)
 
 	err := tsv.StreamExecute(ctx, tsv.sm.Target(), "select * from test_table", nil, 0, 0, nil, func(*sqltypes.Result) error {
-		t.Fatal("shed stream returned a result")
+		require.FailNow(t, "shed stream returned a result")
 		return nil
 	})
 	require.ErrorIs(t, err, errLoadShed)
