@@ -110,6 +110,8 @@ func TestTabletGatewayLoadShed(t *testing.T) {
 		name                                string
 		firstErr, alternateErr, wantErr     error
 		wantAlternateCalls, wantShedRetries int
+		wantRetriesShed                     int
+		maxShedAttempts                     *int
 		noAlternate, noBudget               bool
 		primary, rdonly                     bool
 		canceled                            bool
@@ -119,7 +121,9 @@ func TestTabletGatewayLoadShed(t *testing.T) {
 		{name: "early stream shed", firstErr: shed, stream: true, wantAlternateCalls: 1, wantShedRetries: 1},
 		{name: "no alternate", firstErr: shed, noAlternate: true, wantErr: shed},
 		{name: "no budget", firstErr: shed, noBudget: true, wantErr: shed},
-		{name: "repeated shed exhausts budget", firstErr: shed, alternateErr: shed, wantAlternateCalls: 2, wantShedRetries: 2, wantErr: shed},
+		{name: "repeated shed exhausts shed budget", firstErr: shed, alternateErr: shed, wantAlternateCalls: 1, wantShedRetries: 1, wantRetriesShed: 1, wantErr: shed},
+		{name: "shed retries disabled", firstErr: shed, maxShedAttempts: new(1), wantErr: shed},
+		{name: "shed retries bounded by general budget", firstErr: shed, alternateErr: shed, maxShedAttempts: new(4), wantAlternateCalls: 2, wantShedRetries: 2, wantRetriesShed: 2, wantErr: shed},
 		{name: "alternate unavailable uses remaining budget", firstErr: shed, alternateErr: unavailable, wantAlternateCalls: 2, wantShedRetries: 1, wantErr: unavailable},
 		{name: "generic resource exhausted", firstErr: generic, wantErr: generic},
 		{name: "primary", firstErr: shed, primary: true, wantErr: shed},
@@ -130,11 +134,19 @@ func TestTabletGatewayLoadShed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(utils.LeakCheckContext(t))
 			defer cancel()
-			retriesBefore := loadShedRetries.Get()
+			assert.Equal(t, []string{"Keyspace", "Shard", "TabletType"}, loadShedRetries.Labels())
+			assert.Equal(t, loadShedRetries.Labels(), loadShedRetriesShed.Labels())
+			retriesBefore := loadShedRetries.Counts()
+			retriesShedBefore := loadShedRetriesShed.Counts()
 			hc := discovery.NewFakeHealthCheck(nil)
 			tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "local")
 			defer tg.Close(ctx)
 			tg.retryCount = 2
+			if tc.maxShedAttempts != nil {
+				previous := loadShedMaxAttempts.Get()
+				t.Cleanup(func() { loadShedMaxAttempts.Set(previous) })
+				loadShedMaxAttempts.Set(*tc.maxShedAttempts)
+			}
 			if tc.noBudget {
 				tg.retryCount = 0
 			}
@@ -184,7 +196,9 @@ func TestTabletGatewayLoadShed(t *testing.T) {
 			assert.Equal(t, 1, first.calls)
 			assert.Equal(t, 0, other.calls)
 			assert.Equal(t, tc.wantAlternateCalls, alternate.calls)
-			assert.EqualValues(t, tc.wantShedRetries, loadShedRetries.Get()-retriesBefore)
+			key := "ks.0." + strings.ToLower(tabletType.String())
+			assert.EqualValues(t, tc.wantShedRetries, loadShedRetries.Counts()[key]-retriesBefore[key])
+			assert.EqualValues(t, tc.wantRetriesShed, loadShedRetriesShed.Counts()[key]-retriesShedBefore[key])
 		})
 	}
 }
