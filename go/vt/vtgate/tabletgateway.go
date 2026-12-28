@@ -31,6 +31,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"vitess.io/vitess/go/mysql/collations"
+	"vitess.io/vitess/go/stats"
 	"vitess.io/vitess/go/vt/discovery"
 	"vitess.io/vitess/go/vt/log"
 	"vitess.io/vitess/go/vt/logutil"
@@ -63,6 +64,9 @@ var (
 	balancerKeyspaces   []string
 
 	logCollations = logutil.NewThrottledLogger("CollationInconsistent", 1*time.Minute)
+
+	loadShedRetries     = stats.NewCountersWithMultiLabels("LoadShedRetries", "Tablet RPCs retried after pre-execution load shedding", []string{"Keyspace", "Shard", "TabletType"})
+	loadShedRetriesShed = stats.NewCountersWithMultiLabels("LoadShedRetriesShed", "Tablet RPCs retried after load shedding that were also shed", []string{"Keyspace", "Shard", "TabletType"})
 )
 
 func init() {
@@ -303,6 +307,7 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 	}
 
 	bufferedOnce := false
+	var shedRetries int
 	for i := 0; i < gw.retryCount+1; i++ {
 		// Check if we should buffer PRIMARY queries which failed due to an ongoing failover.
 		// Note: We only buffer once and only "!inTransaction" queries i.e.
@@ -355,7 +360,9 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 			}
 
 			// fail fast if there is no tablet
-			err = vterrors.Errorf(vtrpcpb.Code_UNAVAILABLE, "no healthy tablet available for '%s'", target.String())
+			if !vterrors.IsLoadShed(err) {
+				err = vterrors.Errorf(vtrpcpb.Code_UNAVAILABLE, "no healthy tablet available for '%s'", target.String())
+			}
 			break
 		}
 
@@ -396,20 +403,40 @@ func (gw *TabletGateway) withRetry(ctx context.Context, target *querypb.Target, 
 			break
 		}
 
+		retryingShed := vterrors.IsLoadShed(err)
 		tabletLastUsed = th.Tablet
 		// execute
 		if th.Conn == nil {
-			err = vterrors.VT14003(tabletLastUsed)
+			if !retryingShed {
+				err = vterrors.VT14003(tabletLastUsed)
+			}
 			invalidTablets[topoproto.TabletAliasString(tabletLastUsed.Alias)] = true
 			continue
 		}
 
+		if retryingShed && ctx.Err() != nil {
+			break
+		}
 		gw.updateDefaultConnCollation(tabletLastUsed)
 
+		var shedLabels []string
+		if retryingShed {
+			shedRetries++
+			shedLabels = []string{target.Keyspace, target.Shard, topoproto.TabletTypeLString(target.TabletType)}
+			loadShedRetries.Add(shedLabels, 1)
+		}
 		startTime := time.Now()
 		var canRetry bool
 		canRetry, err = inner(ctx, target, th.Conn)
 		gw.updateStats(target, startTime, err)
+		if vterrors.IsLoadShed(err) {
+			if retryingShed {
+				loadShedRetriesShed.Add(shedLabels, 1)
+			}
+			if shedRetries >= 1 {
+				break
+			}
+		}
 		if canRetry {
 			invalidTablets[topoproto.TabletAliasString(tabletLastUsed.Alias)] = true
 			continue

@@ -841,7 +841,11 @@ func (qre *QueryExecutor) getStreamConn() (*connpool.PooledConn, error) {
 	defer func(start time.Time) {
 		qre.logStats.WaitingForConnection += time.Since(start)
 	}(time.Now())
-	return qre.tsv.qe.streamConns.Get(ctx, qre.setting)
+	conn, err := qre.tsv.qe.streamConns.Get(ctx, qre.setting)
+	if errors.Is(err, smartconnpool.ErrPoolLoadShed) {
+		return nil, errLoadShed
+	}
+	return conn, err
 }
 
 // txFetch fetches from a TxConnection.
