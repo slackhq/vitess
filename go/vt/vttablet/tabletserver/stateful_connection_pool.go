@@ -186,6 +186,9 @@ func (sf *StatefulConnectionPool) NewConn(ctx context.Context, options *querypb.
 		if errors.Is(err, smartconnpool.ErrPoolLoadShed) {
 			return nil, errTxPoolLoadShed
 		}
+		if errors.Is(err, smartconnpool.ErrPoolMemoryPressure) {
+			return nil, errTxPoolMemoryPressure
+		}
 		return nil, err
 	}
 

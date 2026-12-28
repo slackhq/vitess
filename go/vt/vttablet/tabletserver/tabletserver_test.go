@@ -32,6 +32,7 @@ import (
 
 	"vitess.io/vitess/go/mysql/config"
 	"vitess.io/vitess/go/mysql/sqlerror"
+	"vitess.io/vitess/go/pools/smartconnpool"
 	"vitess.io/vitess/go/stats"
 	"vitess.io/vitess/go/streamlog"
 	"vitess.io/vitess/go/vt/callerid"
@@ -54,6 +55,7 @@ import (
 	"vitess.io/vitess/go/vt/tableacl/simpleacl"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/vterrors"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/connpool"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/tabletenv"
 
 	querypb "vitess.io/vitess/go/vt/proto/query"
@@ -1894,6 +1896,46 @@ func TestConvertAndLogResourceExhaustedPreservesPrebuiltError(t *testing.T) {
 			)
 
 			require.Same(t, shedErr, err)
+		})
+	}
+
+	db := fakesqldb.New(t)
+	defer db.Close()
+	dbcfgs := newDBConfigs(db)
+	query := "select * from sensitive_table where id = :id"
+	qre := &QueryExecutor{ctx: ctx, tsv: tsv, logStats: &tabletenv.LogStats{}}
+	txPool := tsv.te.txPool.scp
+	for _, tc := range []struct {
+		name string
+		pool *connpool.Pool
+		get  func() error
+		want string
+	}{
+		{"query", tsv.qe.conns, func() error {
+			_, err := qre.getConn()
+			return err
+		}, "query pool memory pressure"},
+		{"transaction", txPool.conns, func() error {
+			_, err := txPool.NewConn(ctx, nil, nil)
+			return err
+		}, "transaction pool memory pressure"},
+		{"transaction with found rows", txPool.foundRowsPool, func() error {
+			_, err := txPool.NewConn(ctx, &querypb.ExecuteOptions{ClientFoundRows: true}, nil)
+			return err
+		}, "transaction pool memory pressure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.pool.Open(dbcfgs.AppWithDB(), dbcfgs.DbaWithDB(), dbcfgs.AppDebugWithDB())
+			t.Cleanup(tc.pool.Close)
+			tc.pool.ConnPool.Close()
+			tc.pool.ConnPool.Open(func(context.Context) (*connpool.Conn, error) {
+				return nil, smartconnpool.ErrPoolMemoryPressure
+			}, nil)
+			err := tc.get()
+			require.EqualError(t, err, tc.want)
+			require.Equal(t, vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.Code(err))
+			require.Same(t, err, tc.get())
+			require.Same(t, err, tsv.convertAndLogError(ctx, query, map[string]*querypb.BindVariable{"id": sqltypes.Int64BindVariable(1)}, err, nil))
 		})
 	}
 }
