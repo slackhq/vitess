@@ -102,6 +102,21 @@ func (c *loadShedConn) StreamExecute(_ context.Context, _ *querypb.Target, _ str
 	return c.err
 }
 
+func TestDebugEnvLoadShedMaxAttempts(t *testing.T) {
+	previous := loadShedMaxAttempts.Get()
+	t.Cleanup(func() { loadShedMaxAttempts.Set(previous) })
+	loadShedMaxAttempts.Set(1)
+	for _, value := range []string{"0", "-1", "invalid", "99999999999999999999"} {
+		t.Run(value, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/debug/env?format=json&varname=vtgate-load-shed-max-attempts&value="+value, nil)
+			resp := httptest.NewRecorder()
+			debugEnvHandler(nil, resp, req)
+			assert.Equal(t, http.StatusBadRequest, resp.Code)
+			assert.Equal(t, 1, loadShedMaxAttempts.Get())
+		})
+	}
+}
+
 func TestTabletGatewayLoadShed(t *testing.T) {
 	wireErr, err := status.New(codes.ResourceExhausted, "connection pool load shed").WithDetails(&errdetails.ErrorInfo{Domain: "vitess.io", Reason: "LOAD_SHED"})
 	require.NoError(t, err)
@@ -156,9 +171,6 @@ func TestTabletGatewayLoadShed(t *testing.T) {
 				previous := loadShedMaxAttempts.Get()
 				t.Cleanup(func() { loadShedMaxAttempts.Set(previous) })
 				require.Equal(t, http.StatusOK, post(tc.setMaxAttempts).Code)
-				assert.Equal(t, http.StatusBadRequest, post("0").Code)
-				assert.Equal(t, http.StatusBadRequest, post("invalid").Code)
-
 				resp := httptest.NewRecorder()
 				debugEnvHandler(nil, resp, httptest.NewRequest(http.MethodGet, "/debug/env?format=json", nil))
 				require.Equal(t, http.StatusOK, resp.Code)
