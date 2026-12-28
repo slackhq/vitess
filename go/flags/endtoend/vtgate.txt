@@ -260,6 +260,7 @@ Flags:
       --vschema_ddl_authorized_users string                              List of users authorized to execute vschema ddl operations, or '%' to allow all users.
       --vstream-metrics-include-caller                                   Add a CallerID label to VStream metrics, set to the client-supplied effective caller principal, or the MySQL user for SQL VSTREAM. Each distinct principal adds a series per keyspace, shard, and tablet type, and the counters keep their series until VTGate restarts. Streams without a principal get an empty CallerID.
       --vtgate-config-terse-errors                                       prevent bind vars from escaping in returned errors
+      --vtgate-load-shed-max-attempts int                                 Maximum attempts for a load-shed query, including the original attempt. Set to 1 to disable load-shed retries. The general retry limit still applies. (default 2)
       --warming-reads-concurrency int                                    Number of concurrent warming reads allowed (default 500)
       --warming-reads-percent int                                        Percentage of reads on the primary to forward to replicas. Useful for keeping buffer pools warm
       --warming-reads-query-timeout duration                             Timeout of warming read queries (default 5s)

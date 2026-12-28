@@ -68,7 +68,7 @@ var (
 
 	logCollations = logutil.NewThrottledLogger("CollationInconsistent", 1*time.Minute)
 
-	loadShedMaxAttempts = viperutil.Configure(loadShedMaxAttemptsKey, viperutil.Options[int]{Default: 2, Dynamic: true})
+	loadShedMaxAttempts = viperutil.Configure(loadShedMaxAttemptsKey, viperutil.Options[int]{FlagName: loadShedMaxAttemptsKey, Default: 2, Dynamic: true})
 	loadShedRetries     = stats.NewCountersWithMultiLabels("LoadShedRetries", "Tablet RPCs retried after pre-execution load shedding", []string{"Keyspace", "Shard", "TabletType"})
 	loadShedRetriesShed = stats.NewCountersWithMultiLabels("LoadShedRetriesShed", "Tablet RPCs retried after load shedding that were also shed", []string{"Keyspace", "Shard", "TabletType"})
 )
@@ -78,6 +78,8 @@ func init() {
 		fs.StringVar(&CellsToWatch, "cells_to_watch", "", "comma-separated list of cells for watching tablets")
 		fs.DurationVar(&initialTabletTimeout, "gateway_initial_tablet_timeout", 30*time.Second, "At startup, the tabletGateway will wait up to this duration to get at least one tablet per keyspace/shard/tablet type")
 		fs.IntVar(&retryCount, "retry-count", 2, "retry count")
+		fs.Int(loadShedMaxAttemptsKey, loadShedMaxAttempts.Default(), "Maximum attempts for a load-shed query, including the original attempt. Set to 1 to disable load-shed retries. The general retry limit still applies.")
+		viperutil.BindFlags(fs, loadShedMaxAttempts)
 		fs.BoolVar(&balancerEnabled, "enable-balancer", false, "Enable the tablet balancer to evenly spread query load for a given tablet type")
 		fs.StringSliceVar(&balancerVtgateCells, "balancer-vtgate-cells", []string{}, "When in balanced mode, a comma-separated list of cells that contain vtgates (required)")
 		fs.StringSliceVar(&balancerKeyspaces, "balancer-keyspaces", []string{}, "When in balanced mode, a comma-separated list of keyspaces for which to use the balancer (optional)")
