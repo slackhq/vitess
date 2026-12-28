@@ -114,7 +114,7 @@ func TestIdent(t *testing.T) {
 				},
 				Hostname: "host1",
 			},
-			ident: "cell-1 (host1)",
+			ident: "cell-0000000001 (host1)",
 		},
 		{
 			tablet: &topodatapb.Tablet{
@@ -128,7 +128,7 @@ func TestIdent(t *testing.T) {
 					"tag1": "val1",
 				},
 			},
-			ident: "cell-1 (host1 tag1=val1)",
+			ident: "cell-0000000001 (host1 tag1=val1)",
 		},
 	}
 
