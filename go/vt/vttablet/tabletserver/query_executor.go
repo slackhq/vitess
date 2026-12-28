@@ -87,6 +87,10 @@ var (
 		},
 	}
 	errTxThrottled = vterrors.Errorf(vtrpcpb.Code_RESOURCE_EXHAUSTED, "Transaction throttled")
+
+	// Reuse these errors because vterrors.Errorf captures a stack on every call.
+	errLoadShed    = vterrors.Errorf(vtrpcpb.Code_RESOURCE_EXHAUSTED, "load shed")
+	errDMLLoadShed = vterrors.Errorf(vtrpcpb.Code_RESOURCE_EXHAUSTED, "dml load shed")
 )
 
 func returnStreamResult(result *sqltypes.Result) error {
@@ -824,7 +828,10 @@ func (qre *QueryExecutor) getConn() (*connpool.PooledConn, error) {
 		qre.logStats.WaitingForConnection += time.Since(start)
 	}(time.Now())
 	conn, err := qre.tsv.qe.conns.Get(ctx, qre.setting)
-	return conn, markLoadShed(err)
+	if errors.Is(err, smartconnpool.ErrPoolLoadShed) {
+		return nil, errLoadShed
+	}
+	return conn, err
 }
 
 func (qre *QueryExecutor) getStreamConn() (*connpool.PooledConn, error) {
