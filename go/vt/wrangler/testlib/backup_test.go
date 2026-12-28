@@ -190,8 +190,8 @@ func testBackupRestore(t *testing.T, cDetails *compressionDetails) error {
 		"START REPLICA",
 		// These commands come from SetReplicationSource RPC called
 		// to set the correct primary and semi-sync after Backup has concluded.
-		// Since the primary hasn't changed, we only restart replication after fixing semi-sync.
-		"STOP REPLICA",
+		// Since the primary hasn't changed, we only restart the IO thread after fixing semi-sync.
+		"STOP REPLICA IO_THREAD",
 		"START REPLICA",
 	}
 	sourceTablet.FakeMysqlDaemon.FetchSuperQueryMap = map[string]*sqltypes.Result{
@@ -428,8 +428,8 @@ func TestBackupRestoreLagged(t *testing.T) {
 		"START REPLICA",
 		// These commands come from SetReplicationSource RPC called
 		// to set the correct primary and semi-sync after Backup has concluded.
-		// Since the primary hasn't changed, we only restart replication after fixing semi-sync.
-		"STOP REPLICA",
+		// Since the primary hasn't changed, we only restart the IO thread after fixing semi-sync.
+		"STOP REPLICA IO_THREAD",
 		"START REPLICA",
 	}
 	sourceTablet.StartActionLoop(t, wr)
@@ -647,8 +647,8 @@ func TestRestoreUnreachablePrimary(t *testing.T) {
 		"START REPLICA",
 		// These commands come from SetReplicationSource RPC called
 		// to set the correct primary and semi-sync after Backup has concluded.
-		// Since the primary hasn't changed, we only restart replication after fixing semi-sync.
-		"STOP REPLICA",
+		// Since the primary hasn't changed, we only restart the IO thread after fixing semi-sync.
+		"STOP REPLICA IO_THREAD",
 		"START REPLICA",
 	}
 	sourceTablet.StartActionLoop(t, wr)

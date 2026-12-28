@@ -833,3 +833,99 @@ func TestGetMySQLVersionStringAfterMutation(t *testing.T) {
 		require.Less(t, elapsed, 10*time.Second, "deadline-less lookup must still be capped")
 	})
 }
+
+// TestSetReplicationSourceSameSourceRestartsOnlyIOThread verifies that re-applying
+// the source a replica already replicates from (as a builtin backup does when it
+// restarts replication) restarts only the IO thread and never issues a full
+// STOP REPLICA, which would stop a running applier.
+func TestSetReplicationSourceSameSourceRestartsOnlyIOThread(t *testing.T) {
+	ctx := t.Context()
+	ts := memorytopo.NewServer(ctx, "cell1")
+
+	primary := newTestTablet(t, 100, "ks", "0", nil)
+	primary.Type = topodatapb.TabletType_PRIMARY
+	primary.MysqlHostname = "primary-host"
+	primary.MysqlPort = 3306
+	require.NoError(t, ts.CreateTablet(ctx, primary))
+
+	fakeMysqlDaemon := newTestMysqlDaemon(t, 1)
+	fakeMysqlDaemon.Replicating = true
+	fakeMysqlDaemon.IOThreadRunning = true
+	fakeMysqlDaemon.CurrentSourceHost = primary.MysqlHostname
+	fakeMysqlDaemon.CurrentSourcePort = primary.MysqlPort
+	fakeMysqlDaemon.ExpectedExecuteSuperQueryList = []string{
+		"STOP REPLICA IO_THREAD",
+		"START REPLICA",
+	}
+
+	tm := newTestReplicationTM(newTestTablet(t, 101, "ks", "0", nil), fakeMysqlDaemon, ts)
+	tm.tmc = newFakeTMClient()
+
+	err := tm.SetReplicationSource(ctx, primary.Alias, 0, "", false, true, 0)
+	require.NoError(t, err)
+	require.NoError(t, fakeMysqlDaemon.CheckSuperQueryList())
+	require.True(t, fakeMysqlDaemon.Replicating)
+}
+
+// semiSyncNotAckingDaemon reports the replica side of semi-sync as not acking, as
+// MySQL does after rpl_semi_sync_replica_enabled is turned on and before the IO
+// thread reconnects to the source.
+type semiSyncNotAckingDaemon struct {
+	*mysqlctl.FakeMysqlDaemon
+}
+
+func (d *semiSyncNotAckingDaemon) SemiSyncReplicationStatus(ctx context.Context) (bool, error) {
+	return false, nil
+}
+
+// TestFixSemiSyncAndReplicationRestartsOnlyIOThread verifies that a semi-sync change
+// on a running replica restarts only the IO thread, which is what negotiates
+// semi-sync with the source, and never issues a full STOP REPLICA.
+func TestFixSemiSyncAndReplicationRestartsOnlyIOThread(t *testing.T) {
+	tests := []struct {
+		name            string
+		stopIOErr       error
+		expectedQueries []string
+		expectErr       string
+	}{
+		{
+			name: "restarts the IO thread",
+			expectedQueries: []string{
+				"STOP REPLICA IO_THREAD",
+				"START REPLICA",
+			},
+		},
+		{
+			name:      "returns a STOP REPLICA IO_THREAD failure",
+			stopIOErr: errors.New("injected IO stop error"),
+			expectErr: "failed to StopIOThread",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeMysqlDaemon := newTestMysqlDaemon(t, 1)
+			fakeMysqlDaemon.Replicating = true
+			fakeMysqlDaemon.IOThreadRunning = true
+			fakeMysqlDaemon.ExpectedExecuteSuperQueryList = tc.expectedQueries
+			if tc.stopIOErr != nil {
+				fakeMysqlDaemon.ExecuteSuperQueryErrorMap = map[string]error{
+					"STOP REPLICA IO_THREAD": tc.stopIOErr,
+				}
+			}
+
+			tm := newTestReplicationTM(newTestTablet(t, 100, "ks", "0", nil), fakeMysqlDaemon, nil)
+			tm.MysqlDaemon = &semiSyncNotAckingDaemon{FakeMysqlDaemon: fakeMysqlDaemon}
+
+			err := tm.fixSemiSyncAndReplication(t.Context(), topodatapb.TabletType_REPLICA, SemiSyncActionSet)
+			if tc.expectErr != "" {
+				require.ErrorContains(t, err, tc.expectErr)
+				require.ErrorContains(t, err, tc.stopIOErr.Error())
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, fakeMysqlDaemon.CheckSuperQueryList())
+			require.True(t, fakeMysqlDaemon.SemiSyncReplicaEnabled)
+		})
+	}
+}
