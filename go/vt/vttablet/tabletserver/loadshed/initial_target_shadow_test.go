@@ -270,12 +270,18 @@ func TestInitialTargetShadow_LeavingShadowForOffCensorsBurst(t *testing.T) {
 		return ModeOff
 	}
 	s := NewSnake[struct{}](cfg)
+	s.clockFunc = func() int64 { return 0 }
 
-	lockedEnqueueShadowTestRequest(s, 1)
-	require.True(t, s.initialTargetShadow.start(s.clockFunc()))
+	_, dropped := s.Enqueue(struct{}{}, 1)
+	require.Empty(t, dropped)
+	require.True(t, s.initialTargetShadow.active)
+	require.True(t, s.shadowTimerArmed)
 	shadowing.Store(false)
-	s.lockedObserveInitialTargetShadow(nil)
+	assert.Len(t, s.Drain(), 1)
 
+	assert.False(t, s.initialTargetShadow.active)
+	assert.False(t, s.initialTargetShadow.waitingForDrain)
+	assert.False(t, s.shadowTimerArmed)
 	assert.Equal(t, int64(0), s.initialTargetShadowRequired.Count())
 	assert.Equal(t, int64(1), s.initialTargetShadowCensored.Load())
 }

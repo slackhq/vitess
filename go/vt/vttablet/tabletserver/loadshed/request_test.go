@@ -28,6 +28,12 @@ func TestPriorityZeroIsUndroppable(t *testing.T) {
 	assert.True(t, newRequest(struct{}{}, 100).isDroppable())
 }
 
+func TestNewSnakeRejectsInvalidDefaultPriority(t *testing.T) {
+	for _, priority := range []int{-1, numPriorityBuckets + 1} {
+		assert.Panics(t, func() { NewSnake[struct{}](SnakeConfig{DefaultPriority: priority}) }, "default priority %d", priority)
+	}
+}
+
 func TestSnakeUsesDefaultPriorityForInvalidPriority(t *testing.T) {
 	snake := NewSnake[struct{}](SnakeConfig{DefaultPriority: 42})
 
