@@ -18,7 +18,10 @@ package vtgate
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -99,6 +102,21 @@ func (c *loadShedConn) StreamExecute(_ context.Context, _ *querypb.Target, _ str
 	return c.err
 }
 
+func TestDebugEnvLoadShedMaxAttempts(t *testing.T) {
+	previous := loadShedMaxAttempts.Get()
+	t.Cleanup(func() { loadShedMaxAttempts.Set(previous) })
+	loadShedMaxAttempts.Set(1)
+	for _, value := range []string{"0", "-1", "invalid", "99999999999999999999"} {
+		t.Run(value, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/debug/env?format=json&varname=vtgate-load-shed-max-attempts&value="+value, nil)
+			resp := httptest.NewRecorder()
+			debugEnvHandler(nil, resp, req)
+			assert.Equal(t, http.StatusBadRequest, resp.Code)
+			assert.Equal(t, 1, loadShedMaxAttempts.Get())
+		})
+	}
+}
+
 func TestTabletGatewayLoadShed(t *testing.T) {
 	wireErr, err := status.New(codes.ResourceExhausted, "connection pool load shed").WithDetails(&errdetails.ErrorInfo{Domain: "vitess.io", Reason: "LOAD_SHED"})
 	require.NoError(t, err)
@@ -111,6 +129,7 @@ func TestTabletGatewayLoadShed(t *testing.T) {
 		firstErr, alternateErr, wantErr     error
 		wantAlternateCalls, wantShedRetries int
 		wantRetriesShed                     int
+		setMaxAttempts                      string
 		noAlternate, noBudget               bool
 		primary, rdonly                     bool
 		canceled                            bool
@@ -121,6 +140,9 @@ func TestTabletGatewayLoadShed(t *testing.T) {
 		{name: "no alternate", firstErr: shed, noAlternate: true, wantErr: shed},
 		{name: "no budget", firstErr: shed, noBudget: true, wantErr: shed},
 		{name: "repeated shed exhausts shed budget", firstErr: shed, alternateErr: shed, wantAlternateCalls: 1, wantShedRetries: 1, wantRetriesShed: 1, wantErr: shed},
+		{name: "debug env disables shed retries", firstErr: shed, setMaxAttempts: "1", wantErr: shed},
+		{name: "debug env does not disable ordinary retries", firstErr: unavailable, alternateErr: unavailable, setMaxAttempts: "1", wantAlternateCalls: 2, wantErr: unavailable},
+		{name: "debug env cannot raise general budget", firstErr: shed, alternateErr: shed, setMaxAttempts: "4", wantAlternateCalls: 2, wantShedRetries: 2, wantRetriesShed: 2, wantErr: shed},
 		{name: "alternate unavailable uses remaining budget", firstErr: shed, alternateErr: unavailable, wantAlternateCalls: 2, wantShedRetries: 1, wantErr: unavailable},
 		{name: "generic resource exhausted", firstErr: generic, wantErr: generic},
 		{name: "primary", firstErr: shed, primary: true, wantErr: shed},
@@ -139,6 +161,23 @@ func TestTabletGatewayLoadShed(t *testing.T) {
 			tg := NewTabletGateway(ctx, hc, &econtext.FakeTopoServer{}, "local")
 			defer tg.Close(ctx)
 			tg.retryCount = 2
+			if tc.setMaxAttempts != "" {
+				post := func(value string) *httptest.ResponseRecorder {
+					req := httptest.NewRequest(http.MethodPost, "/debug/env?format=json&varname=vtgate-load-shed-max-attempts&value="+value, nil)
+					resp := httptest.NewRecorder()
+					debugEnvHandler(nil, resp, req)
+					return resp
+				}
+				previous := loadShedMaxAttempts.Get()
+				t.Cleanup(func() { loadShedMaxAttempts.Set(previous) })
+				require.Equal(t, http.StatusOK, post(tc.setMaxAttempts).Code)
+				resp := httptest.NewRecorder()
+				debugEnvHandler(nil, resp, httptest.NewRequest(http.MethodGet, "/debug/env?format=json", nil))
+				require.Equal(t, http.StatusOK, resp.Code)
+				var values map[string]string
+				require.NoError(t, json.Unmarshal(resp.Body.Bytes(), &values))
+				require.Equal(t, tc.setMaxAttempts, values["vtgate-load-shed-max-attempts"])
+			}
 			if tc.noBudget {
 				tg.retryCount = 0
 			}

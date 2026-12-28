@@ -123,6 +123,14 @@ func debugEnvHandler(vtg *VTGate, w http.ResponseWriter, r *http.Request) {
 			setDurationVal(discovery.SetHighReplicationLagMinServing)
 		case "min_num_tablets":
 			setIntVal(discovery.SetMinNumTablets)
+		case loadShedMaxAttemptsKey:
+			attempts, err := strconv.Atoi(value)
+			if err != nil || attempts < 1 {
+				http.Error(w, varname+" must be a positive integer", http.StatusBadRequest)
+				return
+			}
+			loadShedMaxAttempts.Set(attempts)
+			msg = fmt.Sprintf("Setting %v to: %v", varname, attempts)
 		}
 	}
 
@@ -142,6 +150,7 @@ func debugEnvHandler(vtg *VTGate, w http.ResponseWriter, r *http.Request) {
 	addDurationVar("discovery_low_replication_lag", discovery.GetLowReplicationLag)
 	addDurationVar("discovery_high_replication_lag_minimum_serving", discovery.GetHighReplicationLagMinServing)
 	addIntVar("min_num_tablets", discovery.GetMinNumTablets)
+	addIntVar(loadShedMaxAttemptsKey, loadShedMaxAttempts.Get)
 
 	format := r.FormValue("format")
 	if format == "json" {
