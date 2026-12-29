@@ -129,7 +129,9 @@ func debugEnvHandler(vtg *VTGate, w http.ResponseWriter, r *http.Request) {
 				http.Error(w, varname+" must be a positive integer", http.StatusBadRequest)
 				return
 			}
+			loadShedControlMu.Lock()
 			loadShedMaxAttempts.Set(attempts)
+			loadShedControlMu.Unlock()
 			msg = fmt.Sprintf("Setting %v to: %v", varname, attempts)
 		}
 	}
