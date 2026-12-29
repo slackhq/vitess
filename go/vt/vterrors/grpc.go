@@ -17,9 +17,11 @@ limitations under the License.
 package vterrors
 
 import (
+	"errors"
 	"fmt"
 	"io"
 
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -45,12 +47,43 @@ func truncateError(err error) string {
 	return fmt.Sprintf("%v %v", truncatedErr, truncateInfo)
 }
 
+const (
+	loadShedDomain = "vitess.io"
+	loadShedReason = "LOAD_SHED"
+)
+
+type loadShedError struct{ error }
+
+func (e *loadShedError) Unwrap() error { return e.error }
+func (e *loadShedError) Cause() error  { return e.error }
+
+// MarkLoadShed marks an error from load shedding before query execution.
+func MarkLoadShed(err error) error {
+	return &loadShedError{err}
+}
+
+// IsLoadShed reports whether an error is marked as pre-execution load shedding.
+func IsLoadShed(err error) bool {
+	for ; err != nil; err = Cause(err) {
+		if _, ok := errors.AsType[*loadShedError](err); ok {
+			return true
+		}
+	}
+	return false
+}
+
 // ToGRPC returns an error as a gRPC error, with the appropriate error code.
 func ToGRPC(err error) error {
 	if err == nil {
 		return nil
 	}
-	return status.Errorf(codes.Code(Code(err)), "%v", truncateError(err))
+	s := status.New(codes.Code(Code(err)), truncateError(err))
+	if s.Code() == codes.ResourceExhausted && IsLoadShed(err) {
+		if marked, err := s.WithDetails(&errdetails.ErrorInfo{Domain: loadShedDomain, Reason: loadShedReason}); err == nil {
+			s = marked
+		}
+	}
+	return s.Err()
 }
 
 // FromGRPC returns a gRPC error as a vtError, translating between error codes.
@@ -58,16 +91,19 @@ func ToGRPC(err error) error {
 // are. For example, io.EOF since our code base checks for this error to find
 // out that a stream has finished.
 func FromGRPC(err error) error {
-	if err == nil {
-		return nil
-	}
-	if err == io.EOF {
-		// Do not wrap io.EOF because we compare against it for finished streams.
+	if err == nil || err == io.EOF {
 		return err
 	}
-	code := codes.Unknown
-	if s, ok := status.FromError(err); ok {
-		code = s.Code()
+	s := status.Convert(err)
+	converted := New(vtrpcpb.Code(s.Code()), err.Error())
+	if s.Code() != codes.ResourceExhausted {
+		return converted
 	}
-	return New(vtrpcpb.Code(code), err.Error())
+	for _, detail := range s.Details() {
+		info, _ := detail.(*errdetails.ErrorInfo)
+		if info.GetDomain() == loadShedDomain && info.GetReason() == loadShedReason {
+			return MarkLoadShed(converted)
+		}
+	}
+	return converted
 }

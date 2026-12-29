@@ -29,6 +29,7 @@ import (
 	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
 	"vitess.io/vitess/go/vt/vtenv"
 	"vitess.io/vitess/go/vt/vterrors"
+	"vitess.io/vitess/go/vt/vttablet/tabletconn"
 
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/tx"
 
@@ -474,6 +475,13 @@ func TestTxPoolLoadShedPropagation(t *testing.T) {
 		case err := <-results:
 			if errors.Is(err, errTxPoolLoadShed) {
 				cancel()
+				tsv := &TabletServer{config: env.Config(), stats: env.Stats(), env: env.Environment()}
+				converted := tsv.convertAndLogError(ctx, "begin", nil, err, nil)
+				require.EqualError(t, converted, "dml load shed")
+				decoded := tabletconn.ErrorFromGRPC(vterrors.ToGRPC(converted))
+				require.Equal(t, vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.Code(decoded))
+				require.EqualError(t, decoded, "vttablet: rpc error: code = ResourceExhausted desc = dml load shed")
+				require.True(t, vterrors.IsLoadShed(decoded))
 				return
 			}
 		case <-ctx.Done():

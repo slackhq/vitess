@@ -1635,6 +1635,7 @@ func (tsv *TabletServer) convertAndLogError(ctx context.Context, sql string, bin
 	}
 
 	errCode := convertErrorCode(err)
+	loadShed := errCode == vtrpcpb.Code_RESOURCE_EXHAUSTED && (errors.Is(err, errLoadShed) || errors.Is(err, errTxPoolLoadShed))
 	tsv.stats.ErrorCounters.Add(errCode.String(), 1)
 
 	callerID := ""
@@ -1681,7 +1682,7 @@ func (tsv *TabletServer) convertAndLogError(ctx context.Context, sql string, bin
 				message = fmt.Sprintf("%s (errno %d) (sqlstate %s)%s: %s", sqlErr.Message, errnum, sqlState, callerID, queryAsString(sql, bindVariables, tsv.Config().SanitizeLogMessages, true, tsv.env.Parser()))
 			}
 		}
-	} else if errCode == vtrpcpb.Code_RESOURCE_EXHAUSTED && (errors.Is(err, errLoadShed) || errors.Is(err, errTxPoolLoadShed)) {
+	} else if loadShed {
 		message = fmt.Sprintf("%v%s", err, callerID)
 	} else {
 		err = vterrors.Errorf(errCode, "%v%s", err.Error(), callerID)
@@ -1698,7 +1699,11 @@ func (tsv *TabletServer) convertAndLogError(ctx context.Context, sql string, bin
 		logStats.Error = err
 	}
 
-	return vterrors.TruncateError(err, tsv.TruncateErrorLen)
+	err = vterrors.TruncateError(err, tsv.TruncateErrorLen)
+	if loadShed {
+		err = vterrors.MarkLoadShed(err)
+	}
+	return err
 }
 
 func convertErrorCode(err error) vtrpcpb.Code {
