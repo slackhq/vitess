@@ -76,6 +76,7 @@ type testPoolConfig struct {
 	minDropDelay    time.Duration
 	initialInterval time.Duration
 	mode            func() loadshed.Mode
+	onMinDropDelay  func()
 }
 
 func (c testPoolConfig) LoadshedConfig(string) loadshed.SnakeConfig {
@@ -95,7 +96,12 @@ func (c testPoolConfig) LoadshedConfig(string) loadshed.SnakeConfig {
 			TargetNs:          func() int64 { return time.Millisecond.Nanoseconds() },
 			InitialTargetNs:   func() int64 { return time.Millisecond.Nanoseconds() },
 			Exponent:          func() float64 { return 1 },
-			MinDropDelayNs:    func() int64 { return minDropDelay.Nanoseconds() },
+			MinDropDelayNs: func() int64 {
+				if c.onMinDropDelay != nil {
+					c.onMinDropDelay()
+				}
+				return minDropDelay.Nanoseconds()
+			},
 		},
 	}
 }
@@ -182,111 +188,247 @@ func TestWaitlistOffUsesLegacyQueue(t *testing.T) {
 	assert.ErrorIs(t, <-errs, ErrConnPoolClosed)
 }
 
+func TestWaitlistMemoryPressureHeadDrop(t *testing.T) {
+	for _, mode := range []loadshed.Mode{loadshed.ModeShadow, loadshed.ModeEnabled} {
+		t.Run(string(mode), func(t *testing.T) {
+			wl := waitlist[*TestConn]{}
+			wl.init("ConnPool", newMutableTestPoolConfig(mode))
+			var pressure atomic.Bool
+			wl.memoryPressure = pressure.Load
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			const maxWaiters = 4
+			start := func(priority int) <-chan error {
+				result := make(chan error, 1)
+				go func() {
+					_, err := wl.waitForConn(ctx, nil, nil, maxWaiters, priority, false)
+					result <- err
+				}()
+				return result
+			}
+			enqueue := func(priority, depth int) <-chan error {
+				result := start(priority)
+				require.Eventually(t, func() bool { return wl.numWaiting() == depth }, 30*time.Second, time.Millisecond)
+				return result
+			}
+			protected := enqueue(loadshed.PriorityUndroppable, 1)
+			important := enqueue(10, 2)
+			oldestLow := enqueue(70, 3)
+			nextLow := enqueue(70, 4)
+
+			pressure.Store(true)
+			require.ErrorIs(t, <-start(80), ErrPoolMemoryPressure)
+			assert.False(t, wl.transitioning.Load())
+			canceled, cancelArrival := context.WithCancel(ctx)
+			cancelArrival()
+			_, err := wl.waitForConn(canceled, nil, nil, maxWaiters, 1, false)
+			require.ErrorIs(t, err, context.Canceled)
+			replacement := start(70)
+			require.ErrorIs(t, <-oldestLow, ErrPoolMemoryPressure)
+			assert.False(t, wl.transitioning.Load())
+			assert.Equal(t, maxWaiters, wl.numWaiting())
+
+			conn := &Pooled[*TestConn]{Conn: &TestConn{}}
+			require.True(t, wl.tryReturnConn(conn))
+			require.NoError(t, <-protected)
+			require.True(t, wl.tryReturnConn(conn))
+			require.NoError(t, <-important)
+
+			for _, result := range []<-chan error{nextLow, replacement} {
+				require.True(t, wl.tryReturnConn(conn))
+				require.NoError(t, <-result)
+			}
+			require.Zero(t, wl.numWaiting())
+
+			pressure.Store(false)
+			undroppable := loadshed.PriorityUndroppable
+			oldestZero := enqueue(undroppable, 1)
+			remaining := make([]<-chan error, 0, maxWaiters)
+			for depth := 2; depth <= maxWaiters; depth++ {
+				remaining = append(remaining, enqueue(undroppable, depth))
+			}
+			pressure.Store(true)
+			require.ErrorIs(t, <-start(1), ErrPoolMemoryPressure)
+			require.Equal(t, maxWaiters, wl.numWaiting())
+			remaining = append(remaining, start(undroppable))
+			require.ErrorIs(t, <-oldestZero, ErrPoolMemoryPressure)
+			require.Equal(t, maxWaiters, wl.numWaiting())
+
+			cancel()
+			for _, result := range remaining {
+				assert.ErrorIs(t, <-result, context.Canceled)
+			}
+			assert.Zero(t, wl.numWaiting())
+			for _, priority := range []int{70, loadshed.PriorityUndroppable} {
+				arrival, cancelArrival := context.WithTimeout(t.Context(), time.Second)
+				_, err := wl.waitForConn(arrival, nil, nil, maxWaiters, priority, false)
+				cancelArrival()
+				assert.ErrorIs(t, err, ErrPoolMemoryPressure)
+			}
+		})
+	}
+}
+
+func TestWaitlistPressureKeepsHandoffGuardDuringReplacement(t *testing.T) {
+	var wl waitlist[*TestConn]
+	var pressure, guarded atomic.Bool
+	wl.init("ConnPool", testPoolConfig{
+		initialInterval: time.Hour,
+		minDropDelay:    time.Hour,
+		onMinDropDelay: func() {
+			if pressure.Load() {
+				guarded.Store(wl.transitioning.Load())
+			}
+		},
+	})
+	wl.memoryPressure = pressure.Load
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	oldest := make(chan error, 1)
+	go func() {
+		_, err := wl.waitForConn(ctx, nil, nil, 0, 70, false)
+		oldest <- err
+	}()
+	require.Eventually(t, func() bool { return wl.numWaiting() == 1 }, time.Second, time.Millisecond)
+	pressure.Store(true)
+	replacement := make(chan error, 1)
+	go func() {
+		_, err := wl.waitForConn(ctx, nil, nil, 0, 70, false)
+		replacement <- err
+	}()
+	require.ErrorIs(t, <-oldest, ErrPoolMemoryPressure)
+	assert.True(t, guarded.Load())
+	assert.False(t, wl.transitioning.Load())
+	require.True(t, wl.tryReturnConn(&Pooled[*TestConn]{Conn: &TestConn{}}))
+	require.NoError(t, <-replacement)
+}
+
+func TestWaitlistPressurePreservesPriorityAcrossModeChanges(t *testing.T) {
+	for _, initialMode := range []loadshed.Mode{loadshed.ModeOff, loadshed.ModeShadow} {
+		t.Run(string(initialMode), func(t *testing.T) {
+			config := newMutableTestPoolConfig(initialMode)
+			wl := waitlist[*TestConn]{}
+			wl.init("ConnPool", config)
+			var pressure atomic.Bool
+			wl.memoryPressure = pressure.Load
+
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			start := func(priority int) <-chan error {
+				result := make(chan error, 1)
+				go func() {
+					_, err := wl.waitForConn(ctx, nil, nil, 0, priority, false)
+					result <- err
+				}()
+				return result
+			}
+			high := start(1)
+			require.Eventually(t, func() bool { return wl.numWaiting() == 1 }, 30*time.Second, time.Millisecond)
+			low := start(100)
+			require.Eventually(t, func() bool { return wl.numWaiting() == 2 }, 30*time.Second, time.Millisecond)
+
+			config.setMode(loadshed.ModeOff)
+			require.Equal(t, 2, wl.maybeStarvingCount())
+			config.setMode(loadshed.ModeShadow)
+			pressure.Store(true)
+			replacement := start(50)
+			select {
+			case err := <-low:
+				require.ErrorIs(t, err, ErrPoolMemoryPressure)
+			case err := <-replacement:
+				t.Fatalf("priority 50 must replace migrated priority 100: %v", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			conn := &Pooled[*TestConn]{Conn: &TestConn{}}
+			require.True(t, wl.tryReturnConn(conn))
+			require.NoError(t, <-high)
+			require.True(t, wl.tryReturnConn(conn))
+			require.NoError(t, <-replacement)
+		})
+	}
+}
+
 func TestWaitlistWaiterCap(t *testing.T) {
 	wl := waitlist[*TestConn]{}
-	wl.init("", nil)
+	wl.init("ConnPool", newMutableTestPoolConfig(loadshed.ModeOff))
+	wl.memoryPressure = func() bool { return true }
 
-	poolClose := make(chan struct{})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	const maxWaiters = 3
 
 	errs := make(chan error, maxWaiters)
 	for i := 1; i <= maxWaiters; i++ {
 		go func() {
-			_, err := wl.waitForConn(t.Context(), nil, poolClose, maxWaiters, 0, false)
+			_, err := wl.waitForConn(ctx, nil, nil, maxWaiters, 70, false)
 			errs <- err
 		}()
 
-		assert.Eventually(t, func() bool {
-			return wl.numWaiting() == i
-		}, 30*time.Second, 5*time.Millisecond)
+		require.Eventually(t, func() bool {
+			return wl.numWaiting() == i || len(errs) != 0
+		}, time.Second, time.Millisecond)
+		if len(errs) != 0 {
+			require.NoError(t, <-errs, "off mode rejected a waiter below the count cap")
+		}
+		require.Equal(t, i, wl.numWaiting())
 	}
 
-	_, err := wl.waitForConn(t.Context(), nil, poolClose, maxWaiters, 0, false)
+	_, err := wl.waitForConn(ctx, nil, nil, maxWaiters, 70, false)
 	assert.ErrorIs(t, err, ErrPoolWaiterCapReached)
 	assert.Equal(t, maxWaiters, wl.numWaiting())
 
-	close(poolClose)
+	cancel()
 	for range maxWaiters {
-		assert.NotErrorIs(t, <-errs, ErrPoolWaiterCapReached)
+		assert.ErrorIs(t, <-errs, context.Canceled)
 	}
 }
 
-func TestWaitlistWaiterCapDisabledWhenSnakeEnabled(t *testing.T) {
-	wl := waitlist[*TestConn]{}
-	config := newMutableTestPoolConfig(loadshed.ModeOff)
-	wl.init("", config)
+func TestWaitlistWaiterCapDisabledInSnakeModes(t *testing.T) {
+	for _, mode := range []loadshed.Mode{loadshed.ModeShadow, loadshed.ModeEnabled} {
+		t.Run(string(mode), func(t *testing.T) {
+			config := newMutableTestPoolConfig(loadshed.ModeOff)
+			wl := waitlist[*TestConn]{}
+			wl.init("ConnPool", config)
+			wl.memoryPressure = func() bool { return false }
 
-	capReachedCount := atomic.Int32{}
-	wl.onWaiterCapReached = func() {
-		capReachedCount.Add(1)
-	}
+			var capReachedCount atomic.Int32
+			wl.onWaiterCapReached = func() { capReachedCount.Add(1) }
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+			const maxWaiters = 1
+			errs := make(chan error, 2)
+			enqueue := func(want int) {
+				go func() {
+					_, err := wl.waitForConn(ctx, nil, nil, maxWaiters, loadshed.PriorityUndroppable, false)
+					errs <- err
+				}()
+				require.Eventually(t, func() bool {
+					return wl.numWaiting() == want || len(errs) != 0
+				}, 30*time.Second, time.Millisecond)
+				require.Equal(t, want, wl.numWaiting())
+			}
 
-	const (
-		maxWaiters = 1
-		waiters    = 2
-	)
+			enqueue(1)
+			config.setMode(mode)
+			enqueue(2)
+			assert.Zero(t, capReachedCount.Load())
 
-	errs := make(chan error, waiters)
-	go func() {
-		_, err := wl.waitForConn(ctx, nil, make(chan struct{}), maxWaiters, loadshed.PriorityUndroppable, false)
-		errs <- err
-	}()
-	require.Eventually(t, func() bool {
-		return wl.numWaiting() == maxWaiters
-	}, time.Second, 5*time.Millisecond)
+			config.setMode(loadshed.ModeOff)
+			probe, stop := context.WithTimeout(ctx, 30*time.Second)
+			defer stop()
+			_, err := wl.waitForConn(probe, nil, nil, maxWaiters, loadshed.PriorityUndroppable, false)
+			assert.ErrorIs(t, err, ErrPoolWaiterCapReached)
+			assert.Equal(t, int32(1), capReachedCount.Load())
+			assert.Equal(t, 2, wl.numWaiting())
 
-	config.setMode(loadshed.ModeEnabled)
-	go func() {
-		_, err := wl.waitForConn(ctx, nil, make(chan struct{}), maxWaiters, loadshed.PriorityUndroppable, false)
-		errs <- err
-	}()
-
-	require.Eventually(t, func() bool {
-		return wl.numWaiting() == waiters
-	}, time.Second, 5*time.Millisecond)
-	assert.Zero(t, capReachedCount.Load())
-
-	config.setMode(loadshed.ModeShadow)
-	_, err := wl.waitForConn(ctx, nil, make(chan struct{}), maxWaiters, loadshed.PriorityUndroppable, false)
-	assert.ErrorIs(t, err, ErrPoolWaiterCapReached)
-	assert.Equal(t, int32(1), capReachedCount.Load())
-
-	cancel()
-	for range waiters {
-		assert.NotErrorIs(t, <-errs, ErrPoolWaiterCapReached)
-	}
-}
-
-func TestWaitlistWaiterCapDisabledWhenSnakeStartsEnabled(t *testing.T) {
-	wl := waitlist[*TestConn]{}
-	wl.init("", newMutableTestPoolConfig(loadshed.ModeEnabled))
-
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
-	const (
-		maxWaiters = 1
-		waiters    = 2
-	)
-
-	errs := make(chan error, waiters)
-	for range waiters {
-		go func() {
-			_, err := wl.waitForConn(ctx, nil, make(chan struct{}), maxWaiters, loadshed.PriorityUndroppable, false)
-			errs <- err
-		}()
-	}
-
-	require.Eventually(t, func() bool {
-		return wl.numWaiting() == waiters
-	}, time.Second, 5*time.Millisecond)
-
-	cancel()
-	for range waiters {
-		assert.NotErrorIs(t, <-errs, ErrPoolWaiterCapReached)
+			cancel()
+			for range 2 {
+				assert.ErrorIs(t, <-errs, context.Canceled)
+			}
+		})
 	}
 }
 

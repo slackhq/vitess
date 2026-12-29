@@ -46,6 +46,9 @@ var (
 	// ErrPoolLoadShed is returned when the connection pool sheds a waiter.
 	ErrPoolLoadShed = vterrors.New(vtrpcpb.Code_RESOURCE_EXHAUSTED, "connection pool load shed")
 
+	// ErrPoolMemoryPressure is returned when the connection pool rejects a wait due to Go memory pressure.
+	ErrPoolMemoryPressure = vterrors.New(vtrpcpb.Code_RESOURCE_EXHAUSTED, "connection pool memory pressure")
+
 	// PoolCloseTimeout is how long to wait for all connections to be returned to the pool during close
 	PoolCloseTimeout = 10 * time.Second
 )
@@ -112,6 +115,8 @@ type Config[C Connection] struct {
 	LogWait         func(time.Time)
 	PoolName        string
 	PoolConfig      PoolConfig
+
+	MemoryPressureHeadDrop bool
 }
 
 // stackMask is the number of connection setting stacks minus one;
@@ -189,6 +194,9 @@ func NewPool[C Connection](config *Config[C]) *ConnPool[C] {
 	pool.config.maxWaiters.Store(uint32(config.MaxWaiters))
 	pool.config.waiterCapDryRun.Store(config.WaiterCapDryRun)
 	pool.wait.init(config.PoolName, config.PoolConfig)
+	if config.MemoryPressureHeadDrop {
+		pool.wait.memoryPressure = underMemoryPressure
+	}
 	pool.wait.onWait = func() {
 		pool.Metrics.waitCount.Add(1)
 	}
@@ -683,7 +691,7 @@ func (pool *ConnPool[C]) get(ctx context.Context, priority int) (*Pooled[C], err
 
 		conn, err = pool.wait.waitForConn(ctx, nil, *closeChan, uint(pool.config.maxWaiters.Load()), priority, pool.config.waiterCapDryRun.Load())
 		if err != nil {
-			if errors.Is(err, ErrPoolWaiterCapReached) || errors.Is(err, ErrPoolLoadShed) {
+			if errors.Is(err, ErrPoolWaiterCapReached) || errors.Is(err, ErrPoolLoadShed) || errors.Is(err, ErrPoolMemoryPressure) {
 				return nil, err
 			}
 			return nil, ErrTimeout
@@ -749,7 +757,7 @@ func (pool *ConnPool[C]) getWithSetting(ctx context.Context, setting *Setting, p
 
 		conn, err = pool.wait.waitForConn(ctx, setting, *closeChan, uint(pool.config.maxWaiters.Load()), priority, pool.config.waiterCapDryRun.Load())
 		if err != nil {
-			if errors.Is(err, ErrPoolWaiterCapReached) || errors.Is(err, ErrPoolLoadShed) {
+			if errors.Is(err, ErrPoolWaiterCapReached) || errors.Is(err, ErrPoolLoadShed) || errors.Is(err, ErrPoolMemoryPressure) {
 				return nil, err
 			}
 			return nil, ErrTimeout

@@ -103,6 +103,9 @@ func NewPool(env tabletenv.Env, name string, cfg tabletenv.ConnPoolConfig) *Pool
 		PoolName:        name,
 		PoolConfig:      loadshedPoolConfig{env: env},
 	}
+	if tabletConfig := env.Config(); tabletConfig != nil {
+		config.MemoryPressureHeadDrop = tabletConfig.PoolMemoryPressureHeadDrop
+	}
 
 	if name != "" {
 		config.LogWait = func(start time.Time) {

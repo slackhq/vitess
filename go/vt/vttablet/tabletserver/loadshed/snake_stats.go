@@ -74,12 +74,20 @@ func PublishStats[T any](exporter statsExporter, prefix string, s *Snake[T]) {
 	exporter.NewCounterFunc(prefix+"ShedCount", "Cumulative requests shed by the Snake load shedder", func() int64 {
 		return s.ShedCount()
 	})
+	exporter.NewCounterFunc(prefix+"MemoryPressureDropCount", "Cumulative queued waiters dropped by Snake due to memory pressure", func() int64 {
+		return s.memoryPressureDropCount.Load()
+	})
+	exporter.NewCounterFunc(prefix+"MemoryPressureRejectCount", "Cumulative incoming waiters rejected by Snake under memory pressure because no eligible queued waiter could be dropped", func() int64 {
+		return s.memoryPressureRejectCount.Load()
+	})
+	exporter.NewCountersFuncWithMultiLabels(prefix+"MemoryPressureDropByPriority", "Cumulative queued waiters dropped due to memory pressure, labeled by victim priority", []string{"priority"}, s.memoryPressureDropByPriority.counts)
+	exporter.NewCountersFuncWithMultiLabels(prefix+"MemoryPressureRejectByPriority", "Cumulative incoming waiters rejected due to memory pressure, labeled by arrival priority", []string{"priority"}, s.memoryPressureRejectByPriority.counts)
 	exporter.NewCountersFuncWithMultiLabels(prefix+"ShedByPriority", "Cumulative requests shed by Snake, labeled by query priority (1 most important through 100 least)", []string{"priority"}, s.shedByPriority.counts)
 	exporter.NewCountersFuncWithMultiLabels(prefix+"QueuedByPriority", "Cumulative requests newly queued in Snake, labeled by query priority (0 undroppable, 1 most important through 100 least); excludes immediate acquisitions and waiters migrated from the legacy queue", []string{"priority"}, s.queuedByPriority.counts)
 	exporter.NewCounterFunc(prefix+"DroppingNanosTotal", "Cumulative nanoseconds CoDel spent in the dropping state, including time when the queue floor prevented shedding. ShedCount measures actual drops.", func() int64 {
 		return s.DroppingNanos()
 	})
-	exporter.NewCounterFunc(prefix+"InitialTargetShadow20xCensoredCount", "Cumulative fixed-20x initial-target shadow bursts censored because shadow mode ended before an outcome was known", func() int64 {
+	exporter.NewCounterFunc(prefix+"InitialTargetShadow20xCensoredCount", "Cumulative fixed-20x initial-target shadow bursts censored because shadow mode ended or memory-pressure admission changed the workload before an outcome was known", func() int64 {
 		return s.initialTargetShadowCensored.Load()
 	})
 	s.sojourn = exporter.NewHistogram(prefix+"SojournNs", "Distribution of Snake queue wait before dequeue, in nanoseconds", loadshedBucketCutoffs)

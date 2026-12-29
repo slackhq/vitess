@@ -1899,6 +1899,52 @@ func TestConvertAndLogResourceExhaustedPreservesPrebuiltError(t *testing.T) {
 			)
 
 			require.ErrorIs(t, err, shedErr)
+			decoded := tabletconn.ErrorFromGRPC(vterrors.ToGRPC(err))
+			assert.True(t, vterrors.IsLoadShed(decoded))
+		})
+	}
+
+	db := fakesqldb.New(t)
+	defer db.Close()
+	dbcfgs := newDBConfigs(db)
+	query := "select * from sensitive_table where id = :id"
+	qre := &QueryExecutor{ctx: ctx, tsv: tsv, logStats: &tabletenv.LogStats{}}
+	txPool := tsv.te.txPool.scp
+	for _, tc := range []struct {
+		name string
+		pool *connpool.Pool
+		get  func() error
+		want string
+	}{
+		{"query", tsv.qe.conns, func() error {
+			_, err := qre.getConn()
+			return err
+		}, "query pool memory pressure"},
+		{"transaction", txPool.conns, func() error {
+			_, err := txPool.NewConn(ctx, nil, nil)
+			return err
+		}, "transaction pool memory pressure"},
+		{"transaction with found rows", txPool.foundRowsPool, func() error {
+			_, err := txPool.NewConn(ctx, &querypb.ExecuteOptions{ClientFoundRows: true}, nil)
+			return err
+		}, "transaction pool memory pressure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.pool.Open(dbcfgs.AppWithDB(), dbcfgs.DbaWithDB(), dbcfgs.AppDebugWithDB())
+			t.Cleanup(tc.pool.Close)
+			tc.pool.ConnPool.Close()
+			tc.pool.ConnPool.Open(func(context.Context) (*connpool.Conn, error) {
+				return nil, smartconnpool.ErrPoolMemoryPressure
+			}, nil)
+			err := tc.get()
+			require.EqualError(t, err, tc.want)
+			require.Equal(t, vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.Code(err))
+			require.Same(t, err, tc.get())
+			converted := tsv.convertAndLogError(ctx, query, map[string]*querypb.BindVariable{"id": sqltypes.Int64BindVariable(1)}, err, nil)
+			require.Same(t, err, converted)
+			decoded := tabletconn.ErrorFromGRPC(vterrors.ToGRPC(converted))
+			assert.Equal(t, vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.Code(decoded))
+			assert.False(t, vterrors.IsLoadShed(decoded))
 		})
 	}
 }

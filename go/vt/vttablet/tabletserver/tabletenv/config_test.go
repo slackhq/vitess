@@ -342,6 +342,15 @@ func TestFlags(t *testing.T) {
 	Init()
 	want.SanitizeLogMessages = true
 	assert.Equal(t, want, currentConfig)
+
+	const memoryPressureHeadDrop = "queryserver-config-pool-memory-pressure-head-drop"
+	flag := fs.Lookup(memoryPressureHeadDrop)
+	require.NotNil(t, flag)
+	assert.Equal(t, "false", flag.DefValue)
+	assert.False(t, NewCurrentConfig().PoolMemoryPressureHeadDrop)
+	t.Cleanup(func() { currentConfig.PoolMemoryPressureHeadDrop = false })
+	require.NoError(t, fs.Parse([]string{"--" + memoryPressureHeadDrop}))
+	assert.True(t, NewCurrentConfig().PoolMemoryPressureHeadDrop)
 }
 
 func TestLoadshedConfigDefaultsOff(t *testing.T) {

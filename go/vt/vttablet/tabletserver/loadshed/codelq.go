@@ -156,6 +156,9 @@ type (
 		// lockstep with droppableLen: every insert/remove pairs with a ++/--.
 		droppable droppableIndex[T]
 
+		// Migrated nonzero priorities are indexed only for memory pressure.
+		migrated *droppableIndex[T]
+
 		cfg               CoDelConfig
 		nowNs             func() int64
 		scheduleDropTimer func(delayNs int64)
@@ -198,6 +201,13 @@ func (q *CoDelQueue[T]) enqueueIf(req *Request[T], enabled bool) {
 	req.codelqEnqueuedAtNs = now
 	req.codelqElem = q.queue.PushBack(req)
 
+	if req.codelqProtected && req.priority != PriorityUndroppable {
+		if q.migrated == nil {
+			q.migrated = &droppableIndex[T]{}
+			q.migrated.init()
+		}
+		q.migrated.insert(req)
+	}
 	if req.isDroppable() {
 		q.droppableLen++
 		q.droppable.insert(req)
@@ -273,6 +283,9 @@ func (q *CoDelQueue[T]) remove(r *Request[T]) {
 	q.queue.Remove(r.codelqElem)
 	r.codelqElem = nil
 
+	if r.codelqProtected && r.priority != PriorityUndroppable {
+		q.migrated.remove(r)
+	}
 	if r.isDroppable() {
 		q.droppableLen--
 		q.droppable.remove(r)
