@@ -17,6 +17,7 @@ limitations under the License.
 package loadshed
 
 import (
+	"fmt"
 	"sync/atomic"
 	"time"
 
@@ -29,6 +30,7 @@ type (
 	// SnakeConfig uses callbacks so runtime changes do not require rebuilding the queue.
 	SnakeConfig struct {
 		CoDel            CoDelConfig
+		DefaultPriority  int
 		Mode             func() Mode
 		DropTimerFired   func()
 		ShadowTimerFired func()
@@ -47,7 +49,9 @@ type (
 		clockFunc           func() int64
 		length              atomic.Int64
 
-		shedCount atomic.Int64
+		shedCount        atomic.Int64
+		shedByPriority   priorityCounters
+		queuedByPriority priorityCounters
 
 		sojourn      *stats.Histogram
 		queueLen     *stats.Histogram
@@ -80,6 +84,9 @@ func defaultClock() int64 {
 }
 
 func NewSnake[T any](cfg SnakeConfig) *Snake[T] {
+	if !IsValidPriority(cfg.DefaultPriority) {
+		panic(fmt.Sprintf("invalid Snake default priority: %d", cfg.DefaultPriority))
+	}
 	s := &Snake[T]{
 		cfg:          cfg,
 		clockFunc:    defaultClock,
@@ -101,16 +108,22 @@ func (s *Snake[T]) lockedObserveLengths() {
 	s.droppableLen.Add(int64(s.q.droppableLen))
 }
 
-func (s *Snake[T]) Enqueue(value T) (*Request[T], []T) {
-	return s.enqueue(value, true)
+func (s *Snake[T]) Enqueue(value T, priority int) (*Request[T], []T) {
+	return s.enqueue(value, priority, true)
 }
 
-func (s *Snake[T]) EnqueueExisting(value T) (*Request[T], []T) {
-	return s.enqueue(value, false)
+func (s *Snake[T]) EnqueueExisting(value T, priority int) (*Request[T], []T) {
+	return s.enqueue(value, priority, false)
 }
 
-func (s *Snake[T]) enqueue(value T, droppable bool) (*Request[T], []T) {
-	req := newRequest(value, droppable)
+func (s *Snake[T]) enqueue(value T, priority int, recordQueued bool) (*Request[T], []T) {
+	if !IsValidPriority(priority) {
+		priority = s.cfg.DefaultPriority
+	}
+	if recordQueued {
+		s.queuedByPriority[priority].Add(1)
+	}
+	req := newRequest(value, priority)
 	s.q.enqueueIf(req, s.loadsheddingAllowed())
 	s.length.Add(1)
 	s.lockedObserveInitialTargetShadow(nil)
@@ -232,7 +245,7 @@ func (s *Snake[T]) lockedEnqueueAdvance() []*Request[T] {
 		if s.q.droppableLen <= keepDroppableFloor {
 			return false
 		}
-		elem := s.q.findDroppable()
+		elem := s.q.findLowestPriorityDroppable()
 		if elem == nil {
 			return false
 		}
@@ -283,6 +296,7 @@ func (s *Snake[T]) droppedValues(requests []*Request[T]) []T {
 	for i, req := range requests {
 		s.length.Add(-1)
 		s.shedCount.Add(1)
+		s.shedByPriority[req.priority].Add(1)
 		values[i] = req.value
 		var zero T
 		req.value = zero

@@ -17,6 +17,8 @@ limitations under the License.
 package loadshed
 
 import (
+	"strconv"
+	"sync/atomic"
 	"time"
 
 	"vitess.io/vitess/go/stats"
@@ -26,6 +28,19 @@ import (
 type statsExporter interface {
 	NewCounterFunc(name, help string, f func() int64) *stats.CounterFunc
 	NewHistogram(name, help string, cutoffs []int64) *stats.Histogram
+	NewCountersFuncWithMultiLabels(name, help string, labels []string, sample func() map[string]int64) *stats.CountersFuncWithMultiLabels
+}
+
+type priorityCounters [numPriorityBuckets + 1]atomic.Int64
+
+func (c *priorityCounters) counts() map[string]int64 {
+	counts := make(map[string]int64)
+	for priority := range c {
+		if count := c[priority].Load(); count != 0 {
+			counts[strconv.Itoa(priority)] = count
+		}
+	}
+	return counts
 }
 
 var loadshedBucketCutoffs = durationNanos(
@@ -59,6 +74,8 @@ func PublishStats[T any](exporter statsExporter, prefix string, s *Snake[T]) {
 	exporter.NewCounterFunc(prefix+"ShedCount", "Cumulative requests shed by the Snake load shedder", func() int64 {
 		return s.ShedCount()
 	})
+	exporter.NewCountersFuncWithMultiLabels(prefix+"ShedByPriority", "Cumulative requests shed by Snake, labeled by query priority (1 most important through 100 least)", []string{"priority"}, s.shedByPriority.counts)
+	exporter.NewCountersFuncWithMultiLabels(prefix+"QueuedByPriority", "Cumulative requests newly queued in Snake, labeled by query priority (0 undroppable, 1 most important through 100 least); excludes immediate acquisitions and waiters migrated from the legacy queue", []string{"priority"}, s.queuedByPriority.counts)
 	exporter.NewCounterFunc(prefix+"DroppingNanosTotal", "Cumulative nanoseconds CoDel spent in the dropping state, including time when the queue floor prevented shedding. ShedCount measures actual drops.", func() int64 {
 		return s.DroppingNanos()
 	})
