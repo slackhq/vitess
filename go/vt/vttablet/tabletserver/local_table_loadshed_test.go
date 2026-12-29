@@ -57,9 +57,14 @@ func TestGetStreamConnPriority(t *testing.T) {
 	qre.plan = &TabletPlan{Plan: &planbuilder.Plan{UsesOnlyLocalTables: true}}
 	assert.Equal(t, 17, qre.getStreamConnPriority())
 
+	qre.options.Priority = "invalid"
+	logger := newTestLogger()
+	t.Cleanup(logger.Close)
+
 	qre.plan = &TabletPlan{Plan: &planbuilder.Plan{UsesOnlyLocalTables: false}}
 	assert.Equal(t, loadshed.PriorityUndroppable, qre.getStreamConnPriority())
 
 	qre.plan = nil
 	assert.Equal(t, loadshed.PriorityUndroppable, qre.getStreamConnPriority())
+	assert.Empty(t, logger.getLogs())
 }

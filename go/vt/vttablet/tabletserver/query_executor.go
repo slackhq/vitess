@@ -859,11 +859,10 @@ func (qre *QueryExecutor) getStreamConn() (*connpool.PooledConn, error) {
 }
 
 func (qre *QueryExecutor) getStreamConnPriority() int {
-	priority := priorityFromOptions(qre.options, qre.tsv.config.LoadshedOlapReadDefaultPriority)
 	if qre.plan == nil || !qre.plan.UsesOnlyLocalTables {
 		return loadshed.PriorityUndroppable
 	}
-	return priority
+	return priorityFromOptions(qre.options, qre.tsv.config.LoadshedOlapReadDefaultPriority)
 }
 
 // txFetch fetches from a TxConnection.
