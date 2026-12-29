@@ -130,8 +130,10 @@ func debugEnvHandler(vtg *VTGate, w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			loadShedControlMu.Lock()
+			previous := loadShedMaxAttempts.Get()
 			loadShedMaxAttempts.Set(attempts)
 			loadShedControlMu.Unlock()
+			logLoadShedCapChange(previous, attempts, "/debug/env")
 			msg = fmt.Sprintf("Setting %v to: %v", varname, attempts)
 		}
 	}

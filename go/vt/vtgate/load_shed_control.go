@@ -18,6 +18,7 @@ package vtgate
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -26,6 +27,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 
 	"vitess.io/vitess/go/vt/log"
@@ -46,7 +48,11 @@ func StartLoadShedControl(socket string) (func(), error) {
 	if !dir.IsDir() || dir.Mode().Perm() != 0700 {
 		return nil, fmt.Errorf("load-shed control socket directory must be a real directory with mode 0700")
 	}
-	listener, err := net.Listen("unix", socket)
+	owner, ok := dir.Sys().(*syscall.Stat_t)
+	if !ok || owner.Uid != uint32(os.Geteuid()) {
+		return nil, fmt.Errorf("load-shed control socket directory must be owned by vtgate's effective user")
+	}
+	listener, err := listenLoadShedControl(socket)
 	if err != nil {
 		return nil, fmt.Errorf("listen on load-shed control socket: %w", err)
 	}
@@ -68,6 +74,47 @@ func StartLoadShedControl(socket string) (func(), error) {
 		}
 	}()
 	return func() { _ = server.Close(); _ = listener.Close() }, nil
+}
+
+func listenLoadShedControl(socket string) (net.Listener, error) {
+	dir, err := os.Open(filepath.Dir(socket))
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	// Serialize stale-file removal and bind across vtgate processes.
+	if err := syscall.Flock(int(dir.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return nil, fmt.Errorf("lock socket directory: %w", err)
+	}
+	info, err := os.Lstat(socket)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil:
+		return nil, err
+	case info.Mode()&os.ModeSocket == 0:
+		return nil, fmt.Errorf("existing path is not a socket")
+	default:
+		conn, err := net.DialTimeout("unix", socket, time.Second)
+		if err == nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("another process is already listening")
+		}
+		if !errors.Is(err, syscall.ECONNREFUSED) && !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("check existing socket: %w", err)
+		}
+		if errors.Is(err, syscall.ECONNREFUSED) {
+			if err := os.Remove(socket); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("remove stale socket: %w", err)
+			}
+		}
+	}
+	return net.Listen("unix", socket)
+}
+
+func logLoadShedCapChange(previous, attempts int, source string) {
+	if previous != attempts {
+		log.Infof("%s changed from %d to %d via %s", loadShedMaxAttemptsKey, previous, attempts, source)
+	}
 }
 
 func loadShedControlHandler(w http.ResponseWriter, r *http.Request) {
@@ -97,7 +144,8 @@ func loadShedControlHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		loadShedControlMu.Lock()
-		if loadShedMaxAttempts.Get() != *change.Expected {
+		previous := loadShedMaxAttempts.Get()
+		if previous != *change.Expected {
 			loadShedControlMu.Unlock()
 			http.Error(w, "load-shed attempt cap changed", http.StatusConflict)
 			return
@@ -105,6 +153,7 @@ func loadShedControlHandler(w http.ResponseWriter, r *http.Request) {
 		loadShedMaxAttempts.Set(*change.Attempts)
 		attempts = loadShedMaxAttempts.Get()
 		loadShedControlMu.Unlock()
+		logLoadShedCapChange(previous, attempts, "control socket")
 	default:
 		w.Header().Set("Allow", "GET, POST")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)

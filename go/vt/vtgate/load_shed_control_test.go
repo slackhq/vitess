@@ -54,6 +54,46 @@ func TestLoadShedControlSocket(t *testing.T) {
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 }
 
+func TestLoadShedControlSocketRestart(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.Chmod(dir, 0700))
+	socket := filepath.Join(dir, "cap.sock")
+	previous, err := net.ListenUnix("unix", &net.UnixAddr{Name: socket, Net: "unix"})
+	require.NoError(t, err)
+	defer previous.Close()
+	_, err = StartLoadShedControl(socket)
+	require.ErrorContains(t, err, "already listening")
+	conn, err := net.Dial("unix", socket)
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+
+	previous.SetUnlinkOnClose(false)
+	require.NoError(t, previous.Close())
+	_, err = os.Lstat(socket)
+	require.NoError(t, err)
+	closeControl, err := StartLoadShedControl(socket)
+	require.NoError(t, err)
+	closeControl()
+	_, err = os.Lstat(socket)
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestLoadShedControlSocketPreservesNonSocket(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.Chmod(dir, 0700))
+	file := filepath.Join(dir, "file")
+	require.NoError(t, os.WriteFile(file, []byte("keep"), 0600))
+	link := filepath.Join(dir, "symlink")
+	require.NoError(t, os.Symlink(file, link))
+	for _, path := range []string{file, link} {
+		_, err := StartLoadShedControl(path)
+		require.ErrorContains(t, err, "not a socket")
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, "keep", string(data))
+	}
+}
+
 func TestLoadShedControlRejectsStaleDebugEnvValue(t *testing.T) {
 	previous := loadShedMaxAttempts.Get()
 	t.Cleanup(func() { loadShedMaxAttempts.Set(previous) })
