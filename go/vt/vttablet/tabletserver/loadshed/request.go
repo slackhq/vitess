@@ -46,6 +46,7 @@ const PriorityUndroppable = 0
 
 type undroppableKey struct{}
 
+// WithUndroppable exempts the request from CoDel shedding without changing its transaction throttler priority.
 func WithUndroppable(ctx context.Context) context.Context {
 	return context.WithValue(ctx, undroppableKey{}, true)
 }
