@@ -77,6 +77,9 @@ type waitlist[C Connection] struct {
 	onWait func()
 	// onWaiterCapReached is called when the waitlist has reached its maximum capacity.
 	onWaiterCapReached func()
+	// onEnqueued is called after a client joins the waitlist, so a token freed
+	// while it was joining still reaches it.
+	onEnqueued func()
 }
 
 // waitForConn blocks until a connection with the given Setting is returned by another client,
@@ -143,6 +146,9 @@ func (wl *waitlist[C]) waitForConn(ctx context.Context, setting *Setting, closeC
 	}
 	wl.mu.Unlock()
 	wl.reject(dropped)
+	if wl.onEnqueued != nil {
+		wl.onEnqueued()
+	}
 
 	select {
 	case <-closeChan:

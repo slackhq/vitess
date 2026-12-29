@@ -231,10 +231,26 @@ func registerTabletEnvFlags(fs *pflag.FlagSet) {
 
 	registerLoadshedFlags(fs, "oltp-read", &currentConfig.LoadshedOltpRead, defaultConfig.LoadshedOltpRead)
 	fs.IntVar(&currentConfig.LoadshedOltpReadDefaultPriority, "loadshed-oltp-read-default-priority", defaultConfig.LoadshedOltpReadDefaultPriority, "Default priority assigned to OLTP reads that lack priority information.")
+	registerAdmissionFlags(fs, "oltp-read", &currentConfig.LoadshedOltpReadAdmission, defaultConfig.LoadshedOltpReadAdmission)
 	registerLoadshedFlags(fs, "olap-read", &currentConfig.LoadshedOlapRead, defaultConfig.LoadshedOlapRead)
 	fs.IntVar(&currentConfig.LoadshedOlapReadDefaultPriority, "loadshed-olap-read-default-priority", defaultConfig.LoadshedOlapReadDefaultPriority, "Default priority assigned to OLAP reads that lack priority information.")
 	registerLoadshedFlags(fs, "tx", &currentConfig.LoadshedTx, defaultConfig.LoadshedTx)
 	fs.IntVar(&currentConfig.LoadshedTxDefaultPriority, "loadshed-tx-default-priority", defaultConfig.LoadshedTxDefaultPriority, "Default priority assigned to transactions and reserved connections that lack priority information. Independent of --tx-throttler-default-priority.")
+}
+
+func registerAdmissionFlags(fs *pflag.FlagSet, pool string, cfg *AdmissionConfig, defaultCfg AdmissionConfig) {
+	if cfg.Mode == "" {
+		cfg.Mode = defaultCfg.Mode
+	}
+	fs.Var(&cfg.Mode, "loadshed-"+pool+"-admission-mode", "Read-pool admission mode for the "+pool+" pool: off or enabled.")
+	fs.IntVar(&cfg.FixedTokens, "loadshed-"+pool+"-admission-fixed-tokens", defaultCfg.FixedTokens, "Token limit for "+pool+" admission. Required above 0 when admission is enabled.")
+	fs.IntVar(&cfg.LongLane, "loadshed-"+pool+"-admission-long-lane", defaultCfg.LongLane, "Escaped "+pool+" queries allowed at once, per CPU.")
+	fs.IntVar(&cfg.LongLaneMin, "loadshed-"+pool+"-admission-long-lane-min", defaultCfg.LongLaneMin, "Minimum escaped "+pool+" queries allowed at once, whatever the CPU count.")
+	fs.BoolVar(&cfg.StallTimer, "loadshed-"+pool+"-admission-stall-timer", defaultCfg.StallTimer, "Escape "+pool+" queries that run longer than the stall multiple times the calm mean to the long lane.")
+	fs.Float64Var(&cfg.StallMultiple, "loadshed-"+pool+"-admission-stall-multiple", defaultCfg.StallMultiple, "How many calm means an "+pool+" query runs before its stall timer fires. Must be > 0.")
+	fs.DurationVar(&cfg.MeanDecay, "loadshed-"+pool+"-admission-mean-decay", defaultCfg.MeanDecay, "Time constant of the time-decayed calm mean of "+pool+" query times. Must be > 0.")
+	fs.DurationVar(&cfg.MeanSeed, "loadshed-"+pool+"-admission-mean-seed", defaultCfg.MeanSeed, "Calm mean of "+pool+" query times before any query is sampled. Must be > 0.")
+	fs.Float64Var(&cfg.EscapeBackstop, "loadshed-"+pool+"-admission-escape-backstop", defaultCfg.EscapeBackstop, "Refuse "+pool+" escapes while mysqld's runnable threads (the host's when mysqld's can't be measured) are at least this many times GOMAXPROCS. 0 means no backstop.")
 }
 
 func registerLoadshedFlags(fs *pflag.FlagSet, pool string, cfg *LoadshedConfig, defaultCfg LoadshedConfig) {
@@ -422,12 +438,13 @@ type TabletConfig struct {
 
 	EnablePerWorkloadTableMetrics bool `json:"-"`
 
-	LoadshedOltpRead                LoadshedConfig `json:"-"`
-	LoadshedOltpReadDefaultPriority int            `json:"-"`
-	LoadshedOlapRead                LoadshedConfig `json:"-"`
-	LoadshedOlapReadDefaultPriority int            `json:"-"`
-	LoadshedTx                      LoadshedConfig `json:"-"`
-	LoadshedTxDefaultPriority       int            `json:"-"`
+	LoadshedOltpRead                LoadshedConfig  `json:"-"`
+	LoadshedOltpReadDefaultPriority int             `json:"-"`
+	LoadshedOltpReadAdmission       AdmissionConfig `json:"-"`
+	LoadshedOlapRead                LoadshedConfig  `json:"-"`
+	LoadshedOlapReadDefaultPriority int             `json:"-"`
+	LoadshedTx                      LoadshedConfig  `json:"-"`
+	LoadshedTxDefaultPriority       int             `json:"-"`
 }
 
 type (
@@ -486,6 +503,98 @@ func (m LoadshedMode) String() string {
 
 func (m LoadshedMode) Type() string {
 	return "loadshed-mode"
+}
+
+type (
+	AdmissionMode string
+
+	// AdmissionConfig configures token admission for a read pool.
+	AdmissionConfig struct {
+		Mode          AdmissionMode
+		FixedTokens   int
+		LongLane      int
+		LongLaneMin   int
+		StallTimer    bool
+		StallMultiple float64
+		MeanDecay     time.Duration
+		MeanSeed      time.Duration
+		// EscapeBackstop refuses escapes while mysqld's runnable threads, the
+		// host's from /proc/loadavg minus the host's mean runnable threads
+		// outside mysqld over the last second, are at least this many times
+		// GOMAXPROCS. /proc/loadavg counts the whole host, not the cgroup, while
+		// GOMAXPROCS follows the cgroup CPU limit, so in a CPU-limited
+		// container on a larger host the backstop refuses more escapes than
+		// the container's own load warrants. Tablets run vttablet directly on
+		// their hosts, where the two agree.
+		EscapeBackstop float64
+	}
+)
+
+const (
+	AdmissionModeOff     AdmissionMode = "off"
+	AdmissionModeEnabled AdmissionMode = "enabled"
+)
+
+func (m *AdmissionMode) Set(value string) error {
+	switch mode := AdmissionMode(value); mode {
+	case AdmissionModeOff, AdmissionModeEnabled:
+		*m = mode
+		return nil
+	default:
+		return fmt.Errorf("admission mode must be %q or %q", AdmissionModeOff, AdmissionModeEnabled)
+	}
+}
+
+func (m AdmissionMode) String() string {
+	return string(m)
+}
+
+func (m AdmissionMode) Type() string {
+	return "admission-mode"
+}
+
+func (c AdmissionConfig) IsEnabled() bool {
+	return c.Mode == AdmissionModeEnabled
+}
+
+// LongLaneLimit is the most escaped queries allowed at once on a host with cpus CPUs.
+func (c AdmissionConfig) LongLaneLimit(cpus int) int {
+	return max(c.LongLaneMin, c.LongLane*cpus)
+}
+
+func (c *TabletConfig) verifyAdmissionConfig() error {
+	cfg := c.LoadshedOltpReadAdmission
+	if cfg.LongLane < 0 {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--loadshed-oltp-read-admission-long-lane must be >= 0 (specified value: %d)", cfg.LongLane)
+	}
+	if cfg.LongLaneMin < 0 {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--loadshed-oltp-read-admission-long-lane-min must be >= 0 (specified value: %d)", cfg.LongLaneMin)
+	}
+	if cfg.FixedTokens < 0 {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--loadshed-oltp-read-admission-fixed-tokens must be >= 0 (specified value: %d)", cfg.FixedTokens)
+	}
+	if !(cfg.StallMultiple > 0) || math.IsInf(cfg.StallMultiple, 0) {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--loadshed-oltp-read-admission-stall-multiple must be > 0 and finite (specified value: %v)", cfg.StallMultiple)
+	}
+	if cfg.MeanDecay <= 0 {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--loadshed-oltp-read-admission-mean-decay must be > 0 (specified value: %v)", cfg.MeanDecay)
+	}
+	if cfg.MeanSeed <= 0 {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--loadshed-oltp-read-admission-mean-seed must be > 0 (specified value: %v)", cfg.MeanSeed)
+	}
+	if !(cfg.EscapeBackstop >= 0) || math.IsInf(cfg.EscapeBackstop, 0) {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--loadshed-oltp-read-admission-escape-backstop must be >= 0 and finite (specified value: %v)", cfg.EscapeBackstop)
+	}
+	if !cfg.IsEnabled() {
+		return nil
+	}
+	if cfg.FixedTokens == 0 {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--loadshed-oltp-read-admission-fixed-tokens must be > 0 when --loadshed-oltp-read-admission-mode is %q", AdmissionModeEnabled)
+	}
+	if cfg.FixedTokens > c.OltpReadPool.Size {
+		return vterrors.Errorf(vtrpcpb.Code_INVALID_ARGUMENT, "--loadshed-oltp-read-admission-fixed-tokens (%d) must be <= --queryserver-config-pool-size (%d)", cfg.FixedTokens, c.OltpReadPool.Size)
+	}
+	return nil
 }
 
 func (c *TabletConfig) LoadshedConfig(poolName string) *LoadshedConfig {
@@ -1230,6 +1339,9 @@ func (c *TabletConfig) Verify() error {
 	if err := c.verifyLoadshedConfig(); err != nil {
 		return err
 	}
+	if err := c.verifyAdmissionConfig(); err != nil {
+		return err
+	}
 	if v := c.HotRowProtection.MaxQueueSize; v <= 0 {
 		return fmt.Errorf("--hot_row_protection_max_queue_size must be > 0 (specified value: %v)", v)
 	}
@@ -1470,6 +1582,15 @@ var defaultConfig = TabletConfig{
 
 	LoadshedOltpRead:                defaultLoadshedConfig(5 * time.Millisecond),
 	LoadshedOltpReadDefaultPriority: sqlparser.MaxPriorityValue,
+	LoadshedOltpReadAdmission: AdmissionConfig{
+		Mode:           AdmissionModeOff,
+		LongLane:       4,
+		LongLaneMin:    48,
+		StallMultiple:  2,
+		MeanDecay:      time.Minute,
+		MeanSeed:       2 * time.Millisecond,
+		EscapeBackstop: 4,
+	},
 	LoadshedOlapRead:                defaultLoadshedConfig(8 * time.Millisecond),
 	LoadshedOlapReadDefaultPriority: sqlparser.MaxPriorityValue,
 	LoadshedTx:                      defaultLoadshedConfig(20 * time.Millisecond),

@@ -226,6 +226,15 @@ Flags:
       --loadshed-olap-read-interval-ratio float                          CoDel observation interval for the olap-read load shedder, as a multiple of its target. (default 20)
       --loadshed-olap-read-mode loadshed-mode                            Load shedding mode for the olap-read pool: off, shadow, enabled, or enabled-replicas. When shedding is enabled on a tablet, Snake replaces the stream pool's waiter cap. (default off)
       --loadshed-olap-read-target duration                               CoDel target delay for the olap-read load shedder. (default 8ms)
+      --loadshed-oltp-read-admission-escape-backstop float               Refuse oltp-read escapes while mysqld's runnable threads (the host's when mysqld's can't be measured) are at least this many times GOMAXPROCS. 0 means no backstop. (default 4)
+      --loadshed-oltp-read-admission-fixed-tokens int                    Token limit for oltp-read admission. Required above 0 when admission is enabled.
+      --loadshed-oltp-read-admission-long-lane int                       Escaped oltp-read queries allowed at once, per CPU. (default 4)
+      --loadshed-oltp-read-admission-long-lane-min int                   Minimum escaped oltp-read queries allowed at once, whatever the CPU count. (default 48)
+      --loadshed-oltp-read-admission-mean-decay duration                 Time constant of the time-decayed calm mean of oltp-read query times. Must be > 0. (default 1m0s)
+      --loadshed-oltp-read-admission-mean-seed duration                  Calm mean of oltp-read query times before any query is sampled. Must be > 0. (default 2ms)
+      --loadshed-oltp-read-admission-mode admission-mode                 Read-pool admission mode for the oltp-read pool: off or enabled. (default off)
+      --loadshed-oltp-read-admission-stall-multiple float                How many calm means an oltp-read query runs before its stall timer fires. Must be > 0. (default 2)
+      --loadshed-oltp-read-admission-stall-timer                         Escape oltp-read queries that run longer than the stall multiple times the calm mean to the long lane.
       --loadshed-oltp-read-default-priority int                          Default priority assigned to OLTP reads that lack priority information. (default 100)
       --loadshed-oltp-read-initial-target duration                       Initial CoDel target delay for the oltp-read load shedder. 0 uses its normal target.
       --loadshed-oltp-read-interval-ratio float                          CoDel observation interval for the oltp-read load shedder, as a multiple of its target. (default 20)
