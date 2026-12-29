@@ -38,6 +38,8 @@ import (
 	"vitess.io/vitess/go/vt/callerid"
 	"vitess.io/vitess/go/vt/sidecardb"
 	"vitess.io/vitess/go/vt/vtenv"
+	"vitess.io/vitess/go/vt/vttablet/tabletconn"
+	"vitess.io/vitess/go/vt/vttablet/tabletserver/connpool"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/tx"
 
 	"vitess.io/vitess/go/mysql/fakesqldb"
@@ -55,7 +57,6 @@ import (
 	"vitess.io/vitess/go/vt/tableacl/simpleacl"
 	"vitess.io/vitess/go/vt/topo/memorytopo"
 	"vitess.io/vitess/go/vt/vterrors"
-	"vitess.io/vitess/go/vt/vttablet/tabletserver/connpool"
 	"vitess.io/vitess/go/vt/vttablet/tabletserver/tabletenv"
 
 	querypb "vitess.io/vitess/go/vt/proto/query"
@@ -1876,7 +1877,9 @@ func TestConvertAndLogResourceExhaustedIncludesCallerID(t *testing.T) {
 	err := tsv.convertAndLogError(ctx, "select 1", nil, vterrors.Errorf(vtrpcpb.Code_RESOURCE_EXHAUSTED, "pool exhausted"), nil)
 
 	require.ErrorContains(t, err, "pool exhausted (CallerID: test-caller)")
-	assert.Equal(t, vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.Code(err))
+	decoded := tabletconn.ErrorFromGRPC(vterrors.ToGRPC(err))
+	assert.Equal(t, vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.Code(decoded))
+	assert.False(t, vterrors.IsLoadShed(decoded))
 }
 
 func TestConvertAndLogResourceExhaustedPreservesPrebuiltError(t *testing.T) {
@@ -1895,7 +1898,9 @@ func TestConvertAndLogResourceExhaustedPreservesPrebuiltError(t *testing.T) {
 				nil,
 			)
 
-			require.Same(t, shedErr, err)
+			require.ErrorIs(t, err, shedErr)
+			decoded := tabletconn.ErrorFromGRPC(vterrors.ToGRPC(err))
+			assert.True(t, vterrors.IsLoadShed(decoded))
 		})
 	}
 
@@ -1935,9 +1940,80 @@ func TestConvertAndLogResourceExhaustedPreservesPrebuiltError(t *testing.T) {
 			require.EqualError(t, err, tc.want)
 			require.Equal(t, vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.Code(err))
 			require.Same(t, err, tc.get())
-			require.Same(t, err, tsv.convertAndLogError(ctx, query, map[string]*querypb.BindVariable{"id": sqltypes.Int64BindVariable(1)}, err, nil))
+			converted := tsv.convertAndLogError(ctx, query, map[string]*querypb.BindVariable{"id": sqltypes.Int64BindVariable(1)}, err, nil)
+			require.Same(t, err, converted)
+			decoded := tabletconn.ErrorFromGRPC(vterrors.ToGRPC(converted))
+			assert.Equal(t, vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.Code(decoded))
+			assert.False(t, vterrors.IsLoadShed(decoded))
 		})
 	}
+}
+
+func TestLoadShedTabletRPCError(t *testing.T) {
+	cfg := tabletenv.NewDefaultConfig()
+	cfg.OltpReadPool.Size = 1
+	cfg.Consolidator = tabletenv.Disable
+	require.NoError(t, cfg.LoadshedOltpRead.SetMode("enabled"))
+	cfg.LoadshedOltpRead.SetTarget(5 * time.Millisecond)
+	cfg.LoadshedOltpRead.SetInitialTarget(5 * time.Millisecond)
+	cfg.LoadshedOltpRead.SetIntervalRatio(1)
+	db, tsv := setupTabletServerTestCustom(t, t.Context(), cfg, "", vtenv.NewTestEnv())
+	defer db.Close()
+	defer tsv.StopService()
+
+	held, err := tsv.qe.conns.Get(t.Context(), nil)
+	require.NoError(t, err)
+	defer held.Recycle()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	target := tsv.sm.Target()
+	results := make(chan error, 6)
+	for range 6 {
+		go func() {
+			_, err := tsv.Execute(ctx, target, "select * from test_table", nil, 0, 0, nil)
+			results <- err
+		}()
+	}
+
+	for range 6 {
+		select {
+		case err := <-results:
+			if errors.Is(err, errLoadShed) {
+				decoded := tabletconn.ErrorFromGRPC(vterrors.ToGRPC(err))
+				require.Equal(t, vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.Code(decoded))
+				require.EqualError(t, decoded, "vttablet: rpc error: code = ResourceExhausted desc = load shed")
+				require.True(t, vterrors.IsLoadShed(decoded))
+				return
+			}
+		case <-ctx.Done():
+			require.FailNow(t, "OLTP read pool did not produce a load-shed rejection")
+		}
+	}
+	require.FailNow(t, "OLTP read pool did not propagate a load-shed rejection")
+}
+
+func TestStreamLoadShedTabletRPCError(t *testing.T) {
+	ctx := t.Context()
+	db, tsv := setupTabletServerTest(t, ctx, "")
+	defer db.Close()
+	defer tsv.StopService()
+
+	pool := tsv.qe.streamConns.ConnPool
+	pool.Close()
+	pool.Open(func(context.Context) (*connpool.Conn, error) {
+		return nil, fmt.Errorf("stream pool: %w", smartconnpool.ErrPoolLoadShed)
+	}, nil)
+
+	err := tsv.StreamExecute(ctx, tsv.sm.Target(), "select * from test_table", nil, 0, 0, nil, func(*sqltypes.Result) error {
+		require.FailNow(t, "shed stream returned a result")
+		return nil
+	})
+	require.ErrorIs(t, err, errLoadShed)
+	decoded := tabletconn.ErrorFromGRPC(vterrors.ToGRPC(err))
+	require.Equal(t, vtrpcpb.Code_RESOURCE_EXHAUSTED, vterrors.Code(decoded))
+	require.EqualError(t, decoded, "vttablet: rpc error: code = ResourceExhausted desc = load shed")
+	require.True(t, vterrors.IsLoadShed(decoded))
 }
 
 func TestTerseErrors(t *testing.T) {

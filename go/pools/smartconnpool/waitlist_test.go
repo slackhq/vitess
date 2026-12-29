@@ -38,6 +38,8 @@ type fakeWaitlistStatsExporter struct {
 	metricName   string
 	gauge        *stats.GaugesFuncWithMultiLabels
 	creates      int
+
+	shadowCensored func() int64
 }
 
 func (e *fakeWaitlistStatsExporter) Name() string {
@@ -55,7 +57,10 @@ func (e *fakeWaitlistStatsExporter) NewGaugesFuncWithMultiLabels(name, help stri
 	return e.gauge
 }
 
-func (e *fakeWaitlistStatsExporter) NewCounterFunc(string, string, func() int64) *stats.CounterFunc {
+func (e *fakeWaitlistStatsExporter) NewCounterFunc(name, _ string, sample func() int64) *stats.CounterFunc {
+	if name == "InitialTargetShadow20xCensoredCount" {
+		e.shadowCensored = sample
+	}
 	return nil
 }
 
@@ -802,6 +807,27 @@ func TestWaitlistModeSnapshot(t *testing.T) {
 			assert.Equal(t, 1, wl.list.Len())
 		})
 	}
+}
+
+func TestWaitlistLeavingShadowCensorsBurst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mode := loadshed.ModeShadow
+		wl := waitlist[*TestConn]{}
+		wl.init("ConnPool", testPoolConfig{mode: func() loadshed.Mode { return mode }})
+		exporter := &fakeWaitlistStatsExporter{}
+		loadshed.PublishStats(exporter, "", wl.snake)
+		require.NotNil(t, exporter.shadowCensored)
+
+		wl.mu.Lock()
+		_, dropped := wl.snake.Enqueue(&list.Element[waiter[*TestConn]]{}, 50)
+		wl.mu.Unlock()
+		require.Empty(t, dropped)
+		require.Zero(t, exporter.shadowCensored())
+
+		mode = loadshed.ModeOff
+		assert.Equal(t, 1, wl.maybeStarvingCount())
+		assert.EqualValues(t, 1, exporter.shadowCensored())
+	})
 }
 
 func TestWaitlistTransitionDoesNotHideWaitersFromConnectionHandoff(t *testing.T) {
