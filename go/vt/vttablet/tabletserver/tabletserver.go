@@ -1214,7 +1214,7 @@ func (tsv *TabletServer) MessageAck(ctx context.Context, target *querypb.Target,
 	if err != nil {
 		return 0, err
 	}
-	count, err = tsv.execDML(ctx, target, func() (string, map[string]*querypb.BindVariable, error) {
+	count, err = tsv.execDML(loadshed.WithUndroppable(ctx), target, func() (string, map[string]*querypb.BindVariable, error) {
 		query, bv := querygen.GenerateAckQuery(sids)
 		return query, bv, nil
 	})
