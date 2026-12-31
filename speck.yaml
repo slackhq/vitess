@@ -21,8 +21,6 @@
 # Left out on purpose:
 #   go install / go run / go generate / go env -w
 #              install or run arbitrary code, or persist Go config
-#   go mod tidy / download / get
-#              rewrite go.mod or go.sum and need network
 #   make *     targets fetch tools and start services the pod doesn't have
 #   git *      Speck has its own git tool
 allowed_commands:
@@ -56,3 +54,10 @@ allowed_commands:
         - "go mod verify"
         - "go doc:*"
         - "which go gofmt gofumpt goimports"
+        # Dependency bumps, e.g. a security fix moving one module to a patched
+        # release: `go get golang.org/x/net@v0.38.0` then `go mod tidy`. These
+        # rewrite go.mod and go.sum and fetch from the Go module proxy; in
+        # module mode they don't build or run the fetched code.
+        - "go get:*"
+        - "go mod tidy"
+        - "go mod download:*"
