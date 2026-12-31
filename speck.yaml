@@ -6,8 +6,9 @@
 #
 # This repo has no devspaces.yaml, so pods use Checkpoint's default config: the
 # shared base image in a container named "devspace". Run commands from the repo
-# root. Pods have no network, and no mysqld, so tests that start MySQL (for
-# example the vstreamer and vreplication packages) still need CI.
+# root. Pods reach the Go module proxy, so a cold build can download modules,
+# but they have no mysqld, so tests that start MySQL (for example the vstreamer
+# and vreplication packages) still need CI.
 #
 # An entry ending in `:*` is a prefix match and allows any trailing arguments;
 # other entries are exact. Checkpoint keeps only entries made of letters,
@@ -15,7 +16,7 @@
 #
 # The `go test` and `go vet` prefixes take package paths under ./go/ and test
 # filters (`-run`). They would also accept flags like -exec or -toolexec; that
-# is accepted here because the pod has no network or credentials.
+# is accepted here because `exec` runs without Speck's credentials.
 #
 # Left out on purpose:
 #   go install / go run / go generate / go env -w
@@ -28,8 +29,9 @@ allowed_commands:
   containers:
     devspace:
       bash:
-        # Build and vet
-        - "go build ./go/..."
+        # Build and vet, for the whole tree or one package, e.g.
+        # `go build ./go/...` or `go build ./go/cmd/vttablet/...`
+        - "go build:*"
         - "go vet:*"
         # Tests, for one package or a subtree, e.g.
         # `go test -count 1 ./go/sqltypes/ -run TestRowPool`
